@@ -1,0 +1,27 @@
+version: 1
+name: demo-shop
+environment: local
+description: >
+  Online shop. /checkout calls payments (essential). /products calls
+  recommendations (nice to have). Both endpoints share one worker pool.
+
+load:
+  base_url: http://127.0.0.1:18080
+  rate: 20
+  timeout: 5s
+  requests:
+    - {name: products, path: /products, expect_body: mug}
+    - {name: checkout, path: /checkout}
+
+slo: {max_error_rate: 0.01, p95_ms: 600}
+phases: {baseline: 6s, fault: 12s, recovery: 10s}
+
+targets:
+  payments:
+    kind: proxy
+    listen: 127.0.0.1:19081
+    upstream: 127.0.0.1:18081
+  recommendations:
+    kind: proxy
+    listen: 127.0.0.1:19082
+    upstream: 127.0.0.1:18082

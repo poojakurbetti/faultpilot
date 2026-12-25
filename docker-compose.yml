@@ -1,0 +1,8 @@
+# Runs the console with ./faultpilot.yaml. In that file, reach your services by a name this
+# container can resolve, and use `listen: 0.0.0.0:<port>` for proxy targets.
+services:
+  faultpilot:
+    build: .
+    ports: ["127.0.0.1:7600:7600"]
+    volumes: [".:/work"]
+    environment: [ANTHROPIC_API_KEY, FAULTPILOT_ENV]

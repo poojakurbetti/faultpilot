@@ -1,0 +1,49 @@
+# One system, five environments. Try: faultpilot check -c examples/multi-cloud.yaml
+name: shop
+description: Online shop. Checkout needs orders; everything else can degrade.
+default_environment: local
+
+load:
+  base_url: http://localhost:8080
+  rate: 20
+  requests:
+    - {name: products, path: /products}
+    - {name: checkout, path: /checkout}
+slo: {max_error_rate: 0.01, p95_ms: 500, recover_within: 10s}
+
+environments:
+  local:
+    targets:
+      orders: {kind: proxy, listen: "127.0.0.1:19081", upstream: "127.0.0.1:8081"}
+
+  aws-staging:
+    load: {base_url: "https://aws.staging.shop.example"}
+    guardrails: {allowed_hosts: [aws.staging.shop.example]}
+    slo: {recover_within: 90s}
+    phases: {fault: 60s, recovery: 120s}
+    targets:
+      orders:
+        {kind: aws, resource: ecs, account_id: "${AWS_ACCOUNT_ID:-111122223333}", region: ap-south-1, cluster: shop, service: orders}
+
+  azure-staging:
+    load: {base_url: "https://azure.staging.shop.example"}
+    guardrails: {allowed_hosts: [azure.staging.shop.example]}
+    slo: {recover_within: 90s}
+    phases: {fault: 60s, recovery: 120s}
+    targets:
+      orders:
+        {kind: azure, resource: vmss, subscription: "${AZURE_SUBSCRIPTION_ID:-00000000-0000-0000-0000-000000000000}", resource_group: shop, name: orders}
+
+  gcp-staging:
+    load: {base_url: "https://gcp.staging.shop.example"}
+    guardrails: {allowed_hosts: [gcp.staging.shop.example]}
+    slo: {recover_within: 90s}
+    phases: {fault: 60s, recovery: 120s}
+    targets:
+      orders: {kind: gcp, resource: mig, project: "${GCP_PROJECT:-my-project}", region: asia-south1, name: orders}
+
+  kubernetes-staging:   # EKS, AKS or GKE: only the context name differs
+    load: {base_url: "https://k8s.staging.shop.example"}
+    guardrails: {allowed_hosts: [k8s.staging.shop.example]}
+    targets:
+      orders: {kind: kubernetes, context: "${KUBE_CONTEXT:-staging}", namespace: shop, deployment: orders, selector: app=orders}

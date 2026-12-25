@@ -1,0 +1,16 @@
+name: ci
+on: [push, pull_request]
+permissions: {contents: read}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: {python: ["3.10", "3.13"]}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python }}"}
+      - uses: grafana/setup-k6-action@v1
+      - run: pip install -e '.[dev]' ruff boto3 'moto[server]'
+      - run: ruff check --select F,E,W --line-length 160 .
+      - run: pytest -q -rs

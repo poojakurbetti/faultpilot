@@ -1,0 +1,23 @@
+:root { color-scheme: light dark;
+  --bg: light-dark(#f6f6f4, #111); --surface: light-dark(#fff, #191919); --ink: light-dark(#191919, #efefef);
+  --muted: light-dark(#666, #9c9c9c); --line: light-dark(#e3e3df, #333); --series: light-dark(#257de0, #338ced);
+  --good: light-dark(#0b6b1c, #5fd070); --bad: light-dark(#b3261e, #ff8a80); --warn: light-dark(#855300, #f0b445); }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
+h1 { font-size: 22px; margin: 0; } h2 { font-size: 18px; margin: 0; overflow-wrap: anywhere; } h3 { font-size: 15px; margin: 22px 0 6px; }
+.muted { color: var(--muted); } .headline { font-size: 17px; margin: 8px 0; } .pre { white-space: pre-wrap; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 16px; min-width: 0; }
+.rhead { display: flex; gap: 10px; align-items: center; }
+.badge { font-size: 12px; font-weight: 650; white-space: nowrap; color: var(--warn); border: 1px solid currentColor; border-radius: 4px; padding: 1px 7px; }
+.badge.HELD { color: var(--good); } .badge.BROKE, .badge.ERROR { color: var(--bad); }
+.scroll { overflow-x: auto; } td { white-space: nowrap; } table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--line); font-weight: 400; }
+thead th { color: var(--muted); font-size: 13px; } th:first-child { text-align: left; }
+details { margin-top: 14px; } summary { cursor: pointer; }
+.chart { position: relative; margin: 14px 0; } .chart svg { display: block; }
+.chart .title { fill: var(--ink); font-size: 13px; font-weight: 600; } .chart .tick { fill: var(--muted); font-size: 11px; }
+.chart .grid { stroke: var(--line); } .chart .band { fill: var(--ink); opacity: .07; }
+.chart .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; }
+.chart .limit { stroke: var(--muted); stroke-dasharray: 4 4; } .chart .cross { stroke: var(--muted); }
+.tip { position: absolute; top: 30px; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; font-size: 12px; width: 128px; }

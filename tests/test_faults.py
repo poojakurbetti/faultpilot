@@ -1,0 +1,98 @@
+"""Inject and undo on every infrastructure target, against stand-in CLIs."""
+
+import json
+
+import pytest
+
+from faultpilot.faults import Injector
+
+AWS = {"kind": "aws", "account_id": "111122223333", "region": "ap-south-1"}
+AZ = {"kind": "azure", "subscription": "sub-1", "resource_group": "rg", "name": "n"}
+GCP = {"kind": "gcp", "project": "proj-1", "name": "n"}
+K8S = {"kind": "kubernetes", "context": "staging", "namespace": "shop", "deployment": "api", "selector": "app=api"}
+
+
+def inject(tmp_path, target, fault):
+    inj = Injector({"t": target}, None, tmp_path / "w")
+    fault = {"target": "t", **fault}
+    inj.inject(fault, inj.prepare(fault))
+    return inj
+
+
+@pytest.mark.parametrize("target, fault", [
+    ({"kind": "docker", "container": "c"}, {"type": "stop"}),
+    ({"kind": "docker", "compose_service": "c"}, {"type": "pause"}),
+    ({**AZ, "resource": "vm"}, {"type": "stop"}),
+    ({**AZ, "resource": "chaos-studio"}, {"type": "run-experiment"}),
+    ({**GCP, "resource": "vm", "zone": "z"}, {"type": "stop"}),
+    ({**AWS, "resource": "fis", "template_id": "EXT1"}, {"type": "run-template"}),
+])
+def test_stop_and_undo(fake_cli, tmp_path, target, fault):
+    inj = inject(tmp_path, target, fault)
+    assert fake_cli.read()["up"] is False and inj.journal.exists()
+    inj.undo()
+    assert fake_cli.read()["up"] is True and not inj.journal.exists()
+
+
+@pytest.mark.parametrize("target, fault", [
+    ({**AZ, "resource": "vmss"}, {"type": "scale", "size": 1}),
+    ({**GCP, "resource": "mig", "region": "r"}, {"type": "scale", "size": 1}),
+    (K8S, {"type": "scale", "replicas": 1}),
+])
+def test_scale_restores_the_original_size(fake_cli, tmp_path, target, fault):
+    fake_cli.write(size=7)
+    inj = inject(tmp_path, target, fault)
+    assert fake_cli.read()["size"] == 1
+    inj.undo()
+    assert fake_cli.read()["size"] == 7
+
+
+def test_fis_undo_uses_the_returned_id(fake_cli, tmp_path):
+    inject(tmp_path, {**AWS, "resource": "fis", "template_id": "EXT1"}, {"type": "run-template"}).undo()
+    assert fake_cli.read()["calls"][-1][-2:] == ["--id", "EXP42"]
+
+
+def test_wrong_aws_account_changes_nothing(fake_cli, tmp_path):
+    fake_cli.write(account="999999999999")
+    with pytest.raises(RuntimeError, match="logged in to account 999999999999"):
+        inject(tmp_path, {**AWS, "resource": "ec2", "instance_id": "i-1"}, {"type": "stop"})
+    assert len(fake_cli.read()["calls"]) == 1
+
+
+def test_scope_is_on_every_command(fake_cli, tmp_path):
+    for target, flag in (({**AZ, "resource": "vm"}, ["--subscription", "sub-1"]),
+                         ({**GCP, "resource": "vm", "zone": "z"}, ["--project", "proj-1"])):
+        fake_cli.write()
+        inject(tmp_path, target, {"type": "stop"}).undo()
+        calls = fake_cli.read()["calls"]
+        assert len(calls) == 3
+        assert all(c[c.index(flag[0]) + 1] == flag[1] for c in calls)
+
+
+def test_crash_then_heal(fake_cli, tmp_path):
+    inject(tmp_path, {"kind": "docker", "container": "c"}, {"type": "stop"})
+    after = Injector({"t": {"kind": "docker", "container": "c"}}, None, tmp_path / "w")
+    with pytest.raises(RuntimeError, match="faultpilot heal"):
+        after.prepare({"target": "t", "type": "stop"})
+    assert after.heal()["type"] == "stop"
+    assert fake_cli.read()["up"] is True and after.heal() is None
+
+
+def test_failed_undo_is_loud_and_keeps_the_journal(fake_cli, tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    inj = inject(tmp_path, {"kind": "docker", "container": "c"}, {"type": "stop"})
+    state = fake_cli.read()
+    fake_cli.write(**{**state, "fail": "docker start"})
+    with pytest.raises(RuntimeError, match="COULD NOT UNDO"):
+        inj.undo()
+    assert json.loads(inj.journal.read_text())["undo"]
+
+
+def test_pod_kill_needs_a_controller(fake_cli, tmp_path):
+    pod = {"metadata": {"name": "api-1", "ownerReferences": [{}]}, "status": {"phase": "Running"}}
+    fake_cli.write(pods=[pod])
+    inject(tmp_path, K8S, {"type": "pod-kill", "count": 1}).undo()
+    assert "api-1" in fake_cli.read()["calls"][-1]
+    fake_cli.write(pods=[{**pod, "metadata": {"name": "bare"}}])
+    with pytest.raises(RuntimeError, match="no controller"):
+        inject(tmp_path, K8S, {"type": "pod-kill", "count": 1})

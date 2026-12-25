@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "faultpilot"
+version = "0.1.0"
+description = "Self-service chaos testing: k6 measures, faultpilot breaks things safely, AI decides what to try next."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = ["PyYAML>=6.0"]
+keywords = ["chaos-engineering", "k6", "resilience", "sre", "fault-injection"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+faultpilot = "faultpilot.cli:main"
+
+[tool.setuptools]
+packages = ["faultpilot", "faultpilot.demo"]
+
+[tool.setuptools.package-data]
+faultpilot = ["web/*", "demo/*.yaml", "*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,68 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>faultpilot</title><style>/*STYLE*/
+.top { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: baseline; margin-bottom: 18px; }
+.grid { display: grid; grid-template-columns: minmax(290px, 370px) minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 820px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+button { font: inherit; padding: 6px 13px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer; }
+button.primary { background: var(--ink); color: var(--surface); border-color: var(--ink); } button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, .hist:focus-visible { outline: 2px solid var(--series); outline-offset: 2px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.exp { border-top: 1px solid var(--line); padding: 12px 0; } .exp:first-child { border: 0; } .exp b { overflow-wrap: anywhere; } .exp p { margin: 3px 0 8px; font-size: 14px; }
+.hist { display: flex; width: 100%; gap: 10px; text-align: left; border: 0; border-top: 1px solid var(--line); border-radius: 0; padding: 9px 0; align-items: center; } .hist span:last-child { overflow-wrap: anywhere; min-width: 0; }
+input[type=number] { width: 58px; font: inherit; padding: 5px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); }
+#msg { color: var(--bad); white-space: pre-wrap; } #msg:empty { display: none; }
+</style></head><body><main>
+<div class="top"><h1>faultpilot</h1><span id="sys" class="muted"></span></div>
+<p id="msg" role="alert"></p>
+<div class="grid"><div>
+  <section class="panel"><h2>Experiments</h2><p class="muted" id="planner"></p><div id="exps"></div>
+    <div class="actions"><button id="plan">Suggest experiments</button></div></section>
+  <section class="panel"><h2>Autopilot</h2><p class="muted">Plans, runs and learns by itself, then narrows in on breaking points. <span id="kinds"></span></p>
+    <div class="actions"><label>Up to <input id="budget" type="number" min="1" max="20" value="5"> experiments</label><button id="auto" class="primary">Start</button></div></section>
+</div><div>
+  <section class="panel" id="stage"></section>
+  <section class="panel"><h2>History</h2><div id="history"></div></section>
+</div></div></main>
+<script>/*CHART*/</script>
+<script>
+const TOKEN = '/*TOKEN*/', $ = (id) => document.getElementById(id);
+let S = null, picked = null, shown = '';
+async function call(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Faultpilot': TOKEN }, body: JSON.stringify(body) });
+  const d = await r.json(); if (!r.ok) throw new Error(d.error); return d;
+}
+const act = (path, body = {}) => call(path, body).then(() => { $('msg').textContent = ''; return tick(); }).catch((e) => { $('msg').textContent = e.message; });
+const drawn = {};
+function put(id, html) { if (drawn[id] !== html) { drawn[id] = html; $(id).innerHTML = html; return true; } }
+function draw() {
+  const busy = S.busy, esc = FP.esc;
+  $('sys').textContent = `${S.system} · ${S.environment}${S.protected ? ' (protected)' : ''} · ${S.targets.join(', ') || 'no targets'}`;
+  $('planner').textContent = `Planner: ${S.planner}`; if (S.note) $('planner').textContent += `. ${S.note}`;
+  $('kinds').textContent = S.protected ? 'Off in protected environments.' : `Only touches ${S.unattended.join(' and ')} targets; anything else needs you to press Run.`;
+  if (S.error) $('msg').textContent = S.error;
+  $('plan').disabled = busy; $('auto').disabled = busy || S.protected;
+  $('plan').textContent = S.planning ? 'Thinking…' : 'Suggest experiments';
+  if (put('exps', S.experiments.map((e, i) => `<div class="exp"><b>${esc(e.name)}</b>${e.source === 'suggested' ? ' <span class="muted">suggested</span>' : ''}<p class="muted">${esc(e.summary)}. ${esc(e.hypothesis)}</p><button data-i="${i}" ${busy ? 'disabled' : ''}>Run</button></div>`).join('') || '<p>None yet. Ask for suggestions below.</p>'))
+    $('exps').querySelectorAll('button').forEach((b) => b.onclick = () => { picked = null; act('/api/run', { name: S.experiments[b.dataset.i].name }); });
+  if (put('history', S.history.map((h) => `<button class="hist" data-id="${esc(h.id)}">${FP.badge(h.verdict)}<span>${esc(h.name)}</span></button>`).join('') || '<p class="muted">Results will appear here.</p>'))
+    $('history').querySelectorAll('button').forEach((b) => b.onclick = () => { picked = b.dataset.id; shown = ''; stage(); });
+}
+async function stage() {
+  const el = $('stage'), live = S.live;
+  if (!picked && live) {
+    const p = live.experiment.phases, key = `live-${live.elapsed}`;
+    if (key === shown) return; shown = key;
+    if (!el.querySelector('#liveplot')) { el.innerHTML = '<h2></h2><p class="headline"></p><div id="liveplot"></div><div class="actions"><button id="stop">Stop and undo the fault</button></div>'; $('stop').onclick = () => act('/api/stop'); }
+    el.querySelector('h2').textContent = live.experiment.name;
+    el.querySelector('.headline').textContent = { baseline: 'Checking the system is healthy first', fault: 'Fault active, watching user traffic', recovery: 'Fault undone, timing recovery' }[live.phase];
+    return FP.chart($('liveplot'), { series: live.series, marks: live.marks, slo: live.slo, span: p.baseline + p.fault + p.recovery });
+  }
+  const id = picked || (S.history[0] && S.history[0].id);
+  if (!id) { if (shown !== 'none') { shown = 'none'; el.innerHTML = '<h2>Nothing has run yet</h2><p class="muted">Run an experiment to watch real traffic respond while a dependency misbehaves.</p>'; } return; }
+  if (id === shown) return; shown = id;
+  FP.result(el, await call(`/api/result?id=${encodeURIComponent(id)}`));
+}
+async function tick() { S = await call('/api/state'); draw(); await stage(); }
+$('plan').onclick = () => act('/api/plan'); $('auto').onclick = () => { picked = null; act('/api/auto', { budget: +$('budget').value }); };
+(async function loop() { try { await tick(); if ($('msg').dataset.off) { $('msg').textContent = ''; delete $('msg').dataset.off; } } catch (e) { $('msg').textContent = 'Lost contact with faultpilot. Is it still running?'; $('msg').dataset.off = 1; } setTimeout(loop, 1000); })();
+</script></body></html>
