@@ -1,0 +1,23 @@
+name: aws-sandbox
+environment: aws-sandbox
+description: Two identical web servers behind a load balancer. Losing one should be invisible.
+
+load:
+  base_url: http://${SANDBOX_HOST}
+  rate: 10
+  requests: [{name: home, path: /, expect_body: ok}]
+slo: {max_error_rate: 0.01, p95_ms: 1000, recover_within: 240s}
+phases: {baseline: 10s, fault: 60s, recovery: 300s}
+guardrails: {allowed_hosts: ["${SANDBOX_HOST}"], max_rate: 20}
+
+targets:
+  web: {kind: aws, resource: asg, account_id: "${AWS_ACCOUNT_ID}", region: "${AWS_REGION}", group: "${SANDBOX_GROUP}"}
+
+experiments:
+  - name: lose-one-server
+    hypothesis: Users notice nothing when one of two servers goes away.
+    fault: {target: web, type: scale, size: 1}
+    phases: {recovery: 20s}
+  - name: lose-every-server
+    hypothesis: The site goes down, the guardrail steps in, and it is back within four minutes.
+    fault: {target: web, type: scale, size: 0}

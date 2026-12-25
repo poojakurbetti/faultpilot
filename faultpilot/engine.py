@@ -83,7 +83,7 @@ def recovery_time(samples, start, end, slo, window=3):
 
 
 class Engine:
-    def __init__(self, cfg: Config, workdir=None, k6=None, on_update=None):
+    def __init__(self, cfg: Config, workdir=None, k6=None, on_update=None, remember=True):
         self.cfg = cfg
         self.workdir = Path(workdir or cfg.root / ".faultpilot")
         self.k6 = find_k6(k6)
@@ -92,7 +92,19 @@ class Engine:
         self.injector = Injector(cfg.targets, self.hub, self.workdir)
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.history: list[dict] = []
+        self.history: list[dict] = self._load_history() if remember else []
+
+    def _load_history(self, limit=200):
+        """Earlier runs against this system and environment, oldest first."""
+        out = []
+        for path in sorted((self.workdir / "runs").glob("*.json"))[-limit:]:
+            try:
+                r = json.loads(path.read_text())
+                if (r["system"], r["environment"]) == (self.cfg.name, self.cfg.env) and r["experiment"]["fault"]:
+                    out.append(r)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # a damaged file only costs us one memory
+        return out
 
     def __enter__(self):
         self.hub.start()
@@ -149,12 +161,12 @@ class Engine:
                 return r
             t1 = time.time()
             r["marks"]["inject"] = round(t1 - t0, 1)
-            self.injector.inject(fault, plan)
-            applied = time.time()
-            if applied - t1 > 2:
-                r["notes"].append(f"The fault took {applied - t1:.0f}s to apply.")
             tripped = None
             try:
+                self._inject(fault, plan, lambda busy: watch(busy, "fault", guard_from=t1))
+                applied = time.time()
+                if applied - t1 > 2:
+                    r["notes"].append(f"The fault took {applied - t1:.0f}s to apply.")
                 watch(applied + ph["fault"], "fault", guard_from=t1)
             except GuardrailTripped as e:
                 tripped = str(e)
@@ -195,6 +207,25 @@ class Engine:
             self.on_update({"phase": "done", "result": r})
         return r
 
+    def _inject(self, fault, plan, watch):
+        """Apply the fault while still watching users, since cloud commands can take minutes."""
+        cancel, failed = threading.Event(), []
+
+        def go():
+            try:
+                self.injector.inject(fault, plan, cancel)
+            except Exception as e:  # re-raised below, on the engine's thread
+                failed.append(e)
+        worker = threading.Thread(target=go, daemon=True)
+        worker.start()
+        try:
+            watch(worker.is_alive)
+        finally:
+            cancel.set()
+            worker.join()
+        if failed:
+            raise failed[0]
+
     def _first_sample(self, run):
         deadline = time.time() + 30
         while time.time() < deadline:
@@ -208,10 +239,14 @@ class Engine:
         raise RuntimeError("k6 produced no requests within 30s; is load.base_url reachable?")
 
     def _watch(self, run, until, phase, r, t0, guard_from):
+        """Watch until a time, or for as long as until() is true."""
         g = self.cfg.guardrails
         window = seconds(g["abort_window"])
+        slow = max(g["abort_p95_ms"] or 5 * self.cfg.slo["p95_ms"], r["experiment"]["expect"]["p95_ms"])
+        going = until if callable(until) else lambda: time.time() < until
         last = 0
-        while (now := time.time()) < until:
+        while going():
+            now = time.time()
             if self.stop_event.is_set():
                 raise Stopped("Stopped by the user; the fault was undone.")
             if run.exited():
@@ -223,6 +258,10 @@ class Engine:
                     if rate >= g["abort_error_rate"]:
                         raise GuardrailTripped(f"Guardrail tripped: {rate:.0%} of requests failed over {window:g}s, "
                                                "so the fault was undone early.")
+                    p95 = stats(recent)["p95_ms"]
+                    if p95 > slow:
+                        raise GuardrailTripped(f"Guardrail tripped: p95 latency reached {p95:.0f} ms over {window:g}s "
+                                               f"(abort limit {slow:g} ms), so the fault was undone early.")
             if now - last >= 1:
                 last = now
                 self.on_update({"phase": phase, "elapsed": round(now - t0, 1), "marks": r["marks"],

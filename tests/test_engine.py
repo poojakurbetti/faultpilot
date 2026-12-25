@@ -109,9 +109,55 @@ def test_infrastructure_fault_is_undone_during_the_run(engine):
     finally:
         engine.on_update = lambda live: None
     assert r["verdict"] == "HELD", r["reasons"]
-    assert {flag for phase, flag in seen if phase == "fault"} == {True}
+    # The first look may come while the fault is still being applied.
+    assert {flag for phase, flag in seen if phase == "fault"} >= {True}
+    assert [flag for phase, flag in seen if phase == "fault"][1:].count(False) == 0
     assert {flag for phase, flag in seen if phase != "fault"} == {False}
     assert not engine.injector.journal.exists()
+
+
+@needs_k6
+@pytest.mark.parametrize("how", ["stop", "guardrail"])
+def test_slow_injection_can_be_interrupted(engine, how):
+    """A cloud CLI may block for minutes; stop and the guard must still work."""
+    flag = engine.cfg.root / "slow"
+    engine.cfg.targets["cloud"] = {"kind": "command", "faults": {"slow": {
+        "inject": ["sh", "-c", f"touch {flag}; sleep 60"], "revert": ["rm", str(flag)]}}}
+    if how == "stop":
+        engine.on_update = lambda live: live["phase"] == "fault" and flag.exists() and engine.stop()
+    else:
+        engine.on_update = lambda live: live["phase"] == "fault" and engine.hub.set("payments", {"type": "blackhole"})
+        threading.Timer(12, lambda: engine.hub.set("payments", None)).start()
+    t = time.time()
+    try:
+        r = run(engine, "cloud", "slow")
+    finally:
+        engine.on_update = lambda live: None
+        engine.hub.set("payments", None)
+        del engine.cfg.targets["cloud"]
+    assert r["verdict"] == "ABORTED" and time.time() - t < 30, r["reasons"]
+    assert ("Guardrail" in r["headline"]) == (how == "guardrail")
+    assert not flag.exists() and not engine.injector.journal.exists()
+
+
+@needs_k6
+def test_severe_slowness_trips_the_guardrail(engine):
+    engine.cfg.guardrails["abort_p95_ms"] = 700
+    try:
+        r = run(engine, "payments", "latency", latency_ms=800)
+    finally:
+        engine.cfg.guardrails["abort_p95_ms"] = None
+    assert r["verdict"] == "ABORTED" and "p95 latency" in r["headline"] and "recovery_s" in r
+
+
+@needs_k6
+def test_results_survive_a_restart(engine):
+    if not engine.history:
+        run(engine, "recommendations", "down")
+    (engine.workdir / "runs" / "99999999-broken.json").write_text("{")
+    again = Engine(engine.cfg)
+    assert [h["id"] for h in again.history] == [h["id"] for h in engine.history]
+    assert Engine(engine.cfg, remember=False).history == []
 
 
 @needs_k6

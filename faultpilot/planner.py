@@ -47,6 +47,7 @@ class RulePlanner:
         self.cfg = cfg
 
     def propose(self, history, limit=3):
+        history = conclusive(history)
         done_names = {h["experiment"]["name"] for h in history}
         tried = {(h["experiment"]["fault"]["target"], h["experiment"]["fault"]["type"]) for h in history}
         out = [e for e in self.cfg.experiments if e["name"] not in done_names]
@@ -155,6 +156,7 @@ class LLMPlanner:
         }
 
     def propose(self, history, limit=3):
+        history = conclusive(history)
         used = {h["experiment"]["name"] for h in history}
         ask = f"Propose up to {limit} experiments.\n{json.dumps(self.context(history))}"
         messages = [{"role": "user", "content": ask}]
@@ -214,6 +216,12 @@ class LLMPlanner:
         if self.provider == "anthropic":
             return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
         return data["choices"][0]["message"]["content"] or ""
+
+
+def conclusive(history):
+    """Runs that taught us something. One that errored or was stopped by hand may be tried again."""
+    return [h for h in history if h["verdict"] in ("HELD", "BROKE")
+            or h["verdict"] == "ABORTED" and "recovery_s" in h]
 
 
 def brief(r):

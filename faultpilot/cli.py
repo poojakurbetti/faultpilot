@@ -166,6 +166,7 @@ def parser():
     common.add_argument("-e", "--env", help="environment from the config file, e.g. aws-staging")
     engine = argparse.ArgumentParser(add_help=False)
     engine.add_argument("--k6", help="path to the k6 binary")
+    engine.add_argument("--fresh", action="store_true", help="ignore earlier results, e.g. after fixing something")
     engine.add_argument("--no-ai", action="store_true", help="use the built-in rules only")
     batch = argparse.ArgumentParser(add_help=False)
     batch.add_argument("--report", help="where to write the HTML report")
@@ -272,14 +273,16 @@ def main(argv=None):
             return 0
         if args.cmd == "plan":
             planner = make_planner(cfg, not args.no_ai)
-            plan = planner.propose([], args.count)
+            history = [] if args.fresh else Engine(cfg, workdir, args.k6).history
+            plan = planner.propose(history, args.count)
             Path(args.output).write_text(yaml.safe_dump({"experiments": plan["experiments"]}, sort_keys=False))
             say(f"Planner: {planner.name}")
             for i, e in enumerate(plan["experiments"], 1):
                 show(e, i)
             say(f"Wrote {args.output}. Review it, then: faultpilot run --plan {args.output}")
             return 0
-        with Engine(cfg, workdir, args.k6, progress() if args.cmd != "ui" else None) as engine:
+        with Engine(cfg, workdir, args.k6, progress() if args.cmd != "ui" else None,
+                    remember=not args.fresh and args.cmd != "demo") as engine:
             def on_signal(*_):
                 if engine.stop_event.is_set() or not engine.lock.locked():
                     raise KeyboardInterrupt

@@ -1,0 +1,91 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Throwaway target for faultpilot. Two small web servers behind a load balancer, reachable only from your IP.
+
+Parameters:
+  VpcId: {Type: "AWS::EC2::VPC::Id", Description: Your default VPC is fine}
+  Subnets: {Type: "List<AWS::EC2::Subnet::Id>", Description: Two public subnets in different availability zones}
+  MyIp:
+    Type: String
+    Description: Your public IP followed by /32
+    AllowedPattern: '\d{1,3}(\.\d{1,3}){3}/32'
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  BalancerAccess:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: faultpilot sandbox load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref MyIp}]
+  ServerAccess:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: faultpilot sandbox servers
+      VpcId: !Ref VpcId
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref BalancerAccess}]
+  Balancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties: {Subnets: !Ref Subnets, SecurityGroups: [!Ref BalancerAccess]}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Balancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref Servers}]
+  Servers:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 8080
+      Protocol: HTTP
+      HealthCheckIntervalSeconds: 5
+      HealthCheckTimeoutSeconds: 2
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: "10"}]
+  Server:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: t3.micro
+        MetadataOptions: {HttpTokens: required}
+        SecurityGroupIds: [!Ref ServerAccess]
+        UserData:
+          Fn::Base64: |
+            #!/bin/bash
+            mkdir -p /srv/web && echo ok > /srv/web/index.html
+            systemd-run --unit=web --property=Restart=always --property=DynamicUser=yes \
+              python3 -m http.server 8080 --directory /srv/web
+  Group:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: Listener
+    Properties:
+      MinSize: "0"
+      MaxSize: "2"
+      DesiredCapacity: "2"
+      VPCZoneIdentifier: !Ref Subnets
+      LaunchTemplate: {LaunchTemplateId: !Ref Server, Version: !GetAtt Server.LatestVersionNumber}
+      TargetGroupARNs: [!Ref Servers]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 120
+      Tags: [{Key: Name, Value: faultpilot-sandbox, PropagateAtLaunch: true}]
+  Operator:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: All that faultpilot needs to test this sandbox
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Action: "autoscaling:DescribeAutoScalingGroups", Resource: "*"}
+          - Effect: Allow
+            Action: autoscaling:SetDesiredCapacity
+            Resource: !Sub "arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${Group}"
+
+Outputs:
+  Host: {Value: !GetAtt Balancer.DNSName}
+  Group: {Value: !Ref Group}
+  PolicyArn: {Value: !Ref Operator}

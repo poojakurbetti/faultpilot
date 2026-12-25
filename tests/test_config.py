@@ -44,7 +44,7 @@ def test_unsafe_experiments_are_refused(make, raw, change, message):
 def test_load_only_goes_to_allowed_hosts(make, raw):
     raw["load"]["base_url"] = "https://example.com"
     assert "allowed_hosts" in errors(make, raw)
-    raw["guardrails"] = {"allowed_hosts": ["example.com"]}
+    raw["guardrails"] = {"allowed_hosts": ["Example.com"]}  # AWS load balancer names have capitals
     make(raw)
 
 

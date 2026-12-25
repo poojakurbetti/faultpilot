@@ -18,6 +18,8 @@ targets:
 
 AWS also accepts `profile`. Quote `account_id`, or YAML may drop leading zeros.
 
+New to this? [examples/aws-sandbox](../examples/aws-sandbox) creates a throwaway AWS target for a first live run.
+
 **Always start with** `faultpilot preflight --env <name>`. It reads the current state and prints the inject and undo
 commands without running them.
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -17,16 +18,34 @@ from . import clouds
 from .clouds import step
 
 
-def run_cmd(argv, timeout=900):
+class Cancelled(RuntimeError):
+    pass
+
+
+def run_cmd(argv, timeout=900, cancel=None):
+    """Run a command to completion, or kill it when `cancel` (an Event) is set."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        # Its own session, so Ctrl-C in the terminal cannot cut an undo short.
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
     except FileNotFoundError:
         raise RuntimeError(f"`{argv[0]}` is not installed or not on PATH") from None
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"`{' '.join(argv[:4])} ...` timed out after {timeout}s") from None
+    deadline = time.time() + timeout
+    while True:
+        try:
+            out, err = p.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            stop = cancel is not None and cancel.is_set()
+            if stop or time.time() > deadline:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.communicate()
+                if stop:
+                    raise Cancelled(f"`{' '.join(argv[:4])} ...` was cancelled") from None
+                raise RuntimeError(f"`{' '.join(argv[:4])} ...` timed out after {timeout}s") from None
     if p.returncode:
-        raise RuntimeError(f"`{' '.join(argv[:6])}` failed: {(p.stderr or p.stdout).strip()[-600:]}")
-    return p.stdout
+        raise RuntimeError(f"`{' '.join(argv[:6])}` failed: {(err or out).strip()[-600:]}")
+    return out
 
 
 def query(argv):
@@ -110,7 +129,7 @@ class Injector:
         target = self.targets[fault["target"]]
         return None if target["kind"] == "proxy" else prepare(target, fault)
 
-    def inject(self, fault, plan):
+    def inject(self, fault, plan, cancel=None):
         if plan is None:
             self.active = {"proxy": fault["target"]}
             self.hub.set(fault["target"], fault)
@@ -118,7 +137,8 @@ class Injector:
         self.active = {"fault": fault, "undo": plan["undo"]}
         self._write(self.active)
         for s in plan["do"]:
-            out = run_cmd(s["argv"])
+            # Never cancel a command whose answer the undo needs.
+            out = run_cmd(s["argv"], cancel=None if plan.get("capture") else cancel)
             if cap := plan.get("capture"):
                 value = json.loads(out)
                 for k in cap["path"]:

@@ -32,6 +32,8 @@ RESOURCES = {
 # The account boundary is mandatory, so a stale login cannot hit another account.
 SCOPE = {"aws": ["account_id", "region"], "azure": ["subscription"], "gcp": ["project"]}
 CHAOS_STUDIO_API = "2024-01-01"
+# An undo can arrive while the cloud is still applying the fault; wait it out.
+BUSY = "(?i)in ?progress|conflict|not ready|notready|stopping|preempted|OperationNotAllowed"
 
 
 def errors(t: dict) -> list[str]:
@@ -127,11 +129,11 @@ def _azure(t, fault, query):
         _need("PowerState/running" in states, f"VM {t['name']} is not running ({', '.join(states)})")
         if kind == "restart":
             return {"do": [step("az", "vm", "restart", *who, *sub)], "undo": []}
-        return {"do": [step("az", "vm", "stop", *who, *sub)], "undo": [step("az", "vm", "start", *who, *sub)]}
+        return {"do": [step("az", "vm", "stop", *who, *sub)], "undo": [step("az", "vm", "start", *who, *sub, retry_if=BUSY)]}
     if res == "vmss":
         size = query(["az", "vmss", "show", *who, *sub])["sku"]["capacity"]
         cmd = ["az", "vmss", "scale", *who, *sub, "--new-capacity"]
-        return {"do": [step(*cmd, fault["size"])], "undo": [step(*cmd, size)]}
+        return {"do": [step(*cmd, fault["size"])], "undo": [step(*cmd, size, retry_if=BUSY)]}
     url = (f"https://management.azure.com/subscriptions/{t['subscription']}/resourceGroups/{t['resource_group']}"
            f"/providers/Microsoft.Chaos/experiments/{t['name']}")
     query(["az", "rest", "--method", "get", "--url", f"{url}?api-version={CHAOS_STUDIO_API}", *sub])
@@ -151,7 +153,7 @@ def _gcp(t, fault, query):
         _need(state == "RUNNING", f"VM {t['name']} is {state}, not RUNNING")
         if kind == "reset":
             return {"do": [step(*cmd, "reset", *where)], "undo": []}
-        return {"do": [step(*cmd, "stop", *where)], "undo": [step(*cmd, "start", *where)]}
+        return {"do": [step(*cmd, "stop", *where)], "undo": [step(*cmd, "start", *where, retry_if=BUSY)]}
     where = [t["name"], *(["--zone", t["zone"]] if t.get("zone") else ["--region", t["region"]]), *common]
     cmd = ["gcloud", "compute", "instance-groups", "managed"]
     size = query([*cmd, "describe", *where])["targetSize"]

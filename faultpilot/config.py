@@ -40,6 +40,7 @@ GUARDRAILS = {
     "max_fault_duration": "120s",
     "allow_production": False,
     "abort_error_rate": 0.9,
+    "abort_p95_ms": None,  # default: 5x slo.p95_ms
     "abort_window": "5s",
     "unattended_kinds": ["proxy", "docker"],
 }
@@ -170,7 +171,7 @@ class Config:
         url = urlsplit(str(ld.get("base_url") or ""))
         if url.scheme not in ("http", "https") or not url.hostname:
             errs.append("load.base_url must be an http(s) URL")
-        elif url.hostname not in self.guardrails["allowed_hosts"]:
+        elif url.hostname not in [str(h).lower() for h in self.guardrails["allowed_hosts"]]:
             errs.append(f"load.base_url host {url.hostname!r} is not in guardrails.allowed_hosts; "
                         "add it only if you own it or may load-test it")
         rate = ld.setdefault("rate", 10)
@@ -198,6 +199,9 @@ class Config:
                     errs.append(f"load.requests[{i}] needs a path starting with /")
         if self.protected and not self.guardrails["allow_production"]:
             errs.append(f"environment {self.env!r} looks like production; set guardrails.allow_production: true to permit it")
+        limit = self.guardrails["abort_p95_ms"]
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit <= 0):
+            errs.append("guardrails.abort_p95_ms must be a number of milliseconds")
         for name, t in self.targets.items():
             errs += [f"targets.{name}: {e}" for e in self._target_errors(t)]
         if errs:

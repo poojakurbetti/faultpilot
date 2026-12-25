@@ -36,6 +36,16 @@ def test_rules_stop_when_everything_is_tried(make, raw):
     assert p.propose([{"experiment": e[0], "verdict": "BROKE"}])["experiments"] == []
 
 
+def test_failed_runs_are_tried_again(make, raw):
+    raw["targets"]["db"]["allow"] = ["down"]
+    cfg = make(raw)
+    p = RulePlanner(cfg)
+    e = p.propose([])["experiments"][0]
+    for verdict in ("ERROR", "INCONCLUSIVE", "ABORTED"):
+        assert p.propose([{"experiment": e, "verdict": verdict}])["experiments"] == [e]
+    assert p.propose([{"experiment": e, "verdict": "ABORTED", "recovery_s": 2}])["experiments"] == []
+
+
 @pytest.fixture
 def llm(make, raw):
     """An LLM planner talking to a local HTTP server that replays canned answers."""

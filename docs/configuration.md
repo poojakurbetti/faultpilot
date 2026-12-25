@@ -63,8 +63,17 @@ A name containing `prod`, `production` or `live` counts as production. Set `prot
 | `max_rate` | 100 per second |
 | `max_fault_duration` | 120s |
 | `abort_error_rate`, `abort_window` | 0.9 over 5s |
+| `abort_p95_ms` | 5 times `slo.p95_ms` |
 | `allow_production` | false |
 | `unattended_kinds` | `[proxy, docker]` |
+
+The guard also watches while a slow cloud fault is still being applied. When it trips, or you press stop, the command is
+cancelled and the undo starts.
+
+## Memory
+
+Results in `.faultpilot/runs` are reloaded for the same `name` and environment, so planning continues where it left off.
+After you fix something, use `--fresh` to start over, or `faultpilot run <name>` to repeat one experiment.
 
 ## AI planner
 

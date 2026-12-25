@@ -93,8 +93,8 @@ See [examples/github-action.yml](examples/github-action.yml).
 
 Version 0.1. The proxy, engine and console are tested with real k6. AWS adapters are tested with the real CLI against
 an emulator, and Google Cloud with the real CLI against a mock API. Azure is tested for argument correctness and
-against a stand-in. **None of the cloud adapters has run against a live account yet**, so start with `preflight` in a
-sandbox. Kubernetes and Docker are tested against stand-ins. Reports welcome.
+against a stand-in. **None of the cloud adapters has run against a live account yet**, so start with
+[the AWS sandbox](examples/aws-sandbox) or `preflight`. Kubernetes and Docker are tested against stand-ins. Reports welcome.
 
 ## License
 
