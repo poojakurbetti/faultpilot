@@ -1,9 +1,36 @@
 # faultpilot
 
-Self-service chaos testing. **k6** measures what users feel, faultpilot breaks things and puts them back, and an
-**AI planner** decides what is worth trying next. Works on a laptop, in CI, and against AWS, Azure and Google Cloud.
+**Find out how your app behaves when something it depends on breaks, before your users do.**
+
+faultpilot slows down or breaks one dependency on purpose while [k6](https://k6.io) sends steady traffic, tells you
+whether users would have noticed, then puts everything back. An AI planner (optional) suggests what to try next.
 
 ![Console](docs/console.png)
+
+## What it does
+
+- **Answers one question per experiment:** if this dependency fails, do users stay within the limits you set?
+- **Breaks things in a controlled way:** slow, failing, hanging or unreachable services, and stopped containers, pods and
+  cloud servers.
+- **Measures what users feel:** failed requests, response times, which endpoints were hit, and how long recovery took.
+- **Looks for breaking points:** autopilot narrows down how slow each dependency can get before users notice.
+- **Undoes its faults:** after each run, when you press stop, or early if things get too bad.
+- **Runs where you do:** one config file for your laptop, CI, Docker, Kubernetes, AWS, Azure and Google Cloud.
+
+## What it does not do
+
+- **It does not fix your app.** It shows the weakness and suggests the usual remedy; the change is yours to make.
+- **It does not prove your app is reliable.** `HELD` means it survived that fault, at that load, that time.
+- **It does not know the root cause.** It sees traffic from the outside, not your code, logs or traces. AI explanations
+  are educated guesses.
+- **It does not let the AI run anything.** The AI suggests; code validates, runs, undoes and decides the verdict.
+- **It is not for production.** Production-looking environments are refused unless you opt in.
+- **It is not a load-testing or security tool.** Load is only the backdrop, and it looks for no vulnerabilities.
+- **It does not cover every failure.** No CPU, memory, disk, DNS or packet-loss faults, no database failover, no
+  serverless faults, and only one fault at a time.
+- **It does not find your services for you,** beyond a basic import from OpenAPI and Docker Compose files.
+- **It is not a shared team service.** The console has no login, scheduling or alerts. Keep it on your own machine.
+- **It is not proven on live clouds yet.** See [Status](#status).
 
 ## Try it in a minute
 
