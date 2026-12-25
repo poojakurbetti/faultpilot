@@ -15,7 +15,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 KINDS = {"file": [], "docker": [], "kubernetes": [], "cloudwatch": ["region"], "prometheus": ["query"]}
-SECRET = re.compile(r"(?i)\b(authorization|bearer|token|secret|password|passwd|api[-_]?key)\b(\W{1,4}(?:bearer\s+|basic\s+)?)[^\s\"',;&]+")
+CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]")
+# Hide too much rather than too little: these lines are saved, shown and possibly sent to an AI.
+SECRETS = [
+    (re.compile(r"(?i)((?:authorization|cookie)[\\\"']*\s*[:=]\s*).*"), r"\1[hidden]"),
+    (re.compile(r"""(?ix)([\w-]*(?:token|secret|passw(?:or)?d|pwd|api[-_]?key|access[-_]?key|private[-_]?key|credential|session)[\w-]*
+                    [\\"']*\s*(?:[:=]|=>|\sis\s)\s*)(\\?"(?:[^"\\]|\\[^"])*\\?"|'[^']*'|[^\s,;&}\])]+)"""), r"\1[hidden]"),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{6,}"), r"\1 [hidden]"),
+    (re.compile(r"(\w+://[^\s:/@]*):[^\s@]+@"), r"\1:[hidden]@"),
+    (re.compile(r"\beyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?"), "[hidden]"),
+    (re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghs|github_pat|xox[a-z]|glpat|AKIA|ASIA)[-_]?[A-Za-z0-9_-]{12,}"), "[hidden]"),
+]
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 MAX_BYTES = 5_000_000
 
@@ -31,6 +41,8 @@ def errors(source):
         k = source["kubernetes"]
         if not isinstance(k, dict) or not all(k.get(x) for x in ("context", "namespace", "selector")):
             errs.append("kubernetes needs context, namespace and selector")
+    elif not all(isinstance(v, str) for v in source.values()):
+        errs.append("values must be text")
     if any(isinstance(v, str) and v.startswith("-") for v in source.values()):
         errs.append("values must not start with '-'")
     return errs
@@ -59,8 +71,8 @@ class Watcher:
                 else:
                     before, during = self._lines(name, s, t0, t1, t2)
                     out[name] = {"changes": log_changes(before, during, t1 - t0, t2 - t1)}
-            except (OSError, RuntimeError, ValueError, KeyError) as e:
-                out[name] = {"changes": [], "error": str(e)[:200]}
+            except Exception as e:  # missing evidence must never change a verdict
+                out[name] = {"changes": [], "error": clean(str(e))[:200]}
         return out
 
     def _lines(self, name, s, t0, t1, t2):
@@ -104,7 +116,10 @@ def _iso(t):
 
 
 def clean(line):
-    return EMAIL.sub("[email]", SECRET.sub(r"\1\2[hidden]", line)).strip()[:300]
+    line = CONTROL.sub("", line)
+    for rule, to in SECRETS:
+        line = rule.sub(to, line)
+    return EMAIL.sub("[email]", line).strip()[:300]
 
 
 def pattern(line):
@@ -144,5 +159,5 @@ def metric_changes(s, t0, t1, t2):
     for k in sorted(set(before) & set(during)):
         a, b = before[k], during[k]
         if abs(b - a) > 0.25 * max(abs(a), 1e-9):
-            out.append({"text": f"{k} went from {a:.4g} to {b:.4g}", "before": a, "during": b})
+            out.append({"text": f"{clean(k)} went from {a:.4g} to {b:.4g}", "before": a, "during": b})
     return out[:8]

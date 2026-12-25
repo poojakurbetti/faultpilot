@@ -103,19 +103,45 @@ def test_combined_faults(make, raw):
             cfg.check_experiment({**EXP, "also": bad})
 
 
+PROD = {"protected": True, "guardrails": {"allow_production": True, "abort_error_rate": 1, "abort_window": "10m"}}
+
+
 def test_production_is_stricter(make, raw):
-    raw["targets"]["cache"] = {**raw["targets"]["db"], "listen": "127.0.0.1:2"}
-    raw["protected"], raw["guardrails"] = True, {"allow_production": True, "abort_error_rate": 1}
-    cfg = make(raw)
-    assert cfg.guardrails["abort_error_rate"] == 0.05 and cfg.guardrails["max_fault_duration"] == 30
+    raw["targets"].update(cache={**raw["targets"]["db"], "listen": "127.0.0.1:2"}, box={"kind": "docker", "container": "b"})
+    cfg = make({**raw, **PROD})
+    g = cfg.guardrails
+    assert (g["abort_error_rate"], g["max_fault_duration"], g["abort_window"]) == (0.05, 30, 5)
     assert cfg.check_experiment(EXP)["fault"]["percent"] == 10
     for bad in ({"fault": {**EXP["fault"], "percent": 50}}, {"fault": {"target": "db", "type": "down"}},
+                {"fault": {"target": "box", "type": "packet-loss", "percent": 100}},
+                {"fault": {"target": "box", "type": "disconnect"}},
                 {"phases": {"fault": "60s"}}, {"also": [{"target": "cache", "type": "latency"}]}):
         with pytest.raises(ConfigError):
             cfg.check_experiment({**EXP, **bad})
 
 
-@pytest.mark.parametrize("source", [{}, {"file": "a", "docker": "b"}, {"prometheus": "http://x"}, {"docker": "--all"},
+def test_production_cannot_be_talked_out_of_it(make, raw):
+    raw["environments"] = {"prod": {"protected": False}}
+    assert "looks like production" in errors(make, raw, "prod")
+
+
+@pytest.mark.parametrize("change", [
+    {"guardrails": {"max_fault_duration": float("nan")}}, {"guardrails": {"abort_error_rate": float("nan")}},
+    {"guardrails": {"abort_error_rate": "0.5"}}, {"guardrails": {"abort_p95_ms": float("inf")}},
+    {"guardrails": {"max_rate": None}}, {"guardrails": {"allow_production": "false"}},
+    {"ai": {"send_evidence": "false"}}, {"protected": "yes"}])
+def test_limits_must_be_real_values(make, raw, change):
+    assert errors(make, {**raw, **change})
+
+
+def test_odd_types_from_an_ai_are_refused_cleanly(make, raw):
+    cfg = make(raw)
+    for fault in ({"target": ["db"], "type": "down"}, {"target": "db", "type": ["down"]}, {"target": {}, "type": {}}):
+        with pytest.raises(ConfigError):
+            cfg.check_experiment({"name": "x", "fault": fault})
+
+
+@pytest.mark.parametrize("source", [{}, {"file": "a", "docker": "b"}, {"prometheus": "http://x"}, {"docker": "--all"}, {"docker": 123},
                                     {"kubernetes": {"context": "c"}}, "x"])
 def test_bad_evidence(make, raw, source):
     raw["evidence"] = {"x": source}

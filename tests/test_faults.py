@@ -112,3 +112,52 @@ def test_one_failed_undo_does_not_stop_the_other(fake_cli, tmp_path, monkeypatch
     assert [e["fault"]["target"] for e in json.loads(inj.journal.read_text())] == ["c"]
     fake_cli.write(**{**fake_cli.read(), "fail": None})
     assert len(inj.heal()) == 1 and fake_cli.read()["up"] and not inj.journal.exists()
+
+
+def docker_info(monkeypatch, **host):
+    info = {"Id": "abc", "State": {"Status": "running"}, "HostConfig": host,
+            "NetworkSettings": {"Networks": {"a": {}, "b": {}}}}
+    monkeypatch.setattr("faultpilot.faults.query", lambda argv: [info] if "inspect" in argv else 8 * 1024 ** 3)
+
+
+@pytest.mark.parametrize("host, kind, message", [
+    ({"NetworkMode": "host"}, "dns-down", "more than the container"),
+    ({"NetworkMode": "container:x"}, "packet-loss", "more than the container"),
+    ({"AutoRemove": True}, "stop", "--rm"),
+])
+def test_dangerous_containers_are_refused(monkeypatch, tmp_path, host, kind, message):
+    docker_info(monkeypatch, **host)
+    with pytest.raises(RuntimeError, match=message):
+        Injector({"c": {"kind": "docker", "container": "c"}}, None, tmp_path).prepare({"target": "c", "type": kind, "percent": 5})
+
+
+def test_a_container_killed_by_its_fault_is_started_again(monkeypatch, tmp_path):
+    docker_info(monkeypatch)
+    plan = Injector({"c": {"kind": "docker", "container": "c"}}, None, tmp_path).prepare({"target": "c", "type": "memory-limit", "mb": 64})
+    assert plan["undo"][0]["argv"] == ["docker", "start", "c"]
+
+
+def test_every_undo_step_and_fault_is_tried(tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    calls = []
+
+    class Hub:
+        def set(self, name, fault):
+            calls.append((name, fault))
+    flag = tmp_path / "flag"
+    broken = tmp_path / "not-executable"
+    broken.write_text("")
+    inj = Injector({}, Hub(), tmp_path / "w")
+    inj.inject({"target": "p", "type": "down"}, None)
+    inj.inject({"target": "x", "type": "y"}, {"do": [], "undo": [{"argv": [str(broken)]}, {"argv": ["touch", str(flag)]}]})
+    with pytest.raises(RuntimeError, match="COULD NOT UNDO"):
+        inj.undo()
+    assert flag.exists() and calls[-1] == ("p", None)
+    assert [e["fault"]["target"] for e in inj.active] == ["x"] and inj.journal.exists()
+
+
+def test_heal_reads_the_old_journal(fake_cli, tmp_path):
+    fake_cli.write(up=False)
+    inj = Injector({}, None, tmp_path)
+    inj.journal.write_text(json.dumps({"fault": {"target": "c", "type": "stop"}, "undo": [{"argv": ["docker", "start", "c"]}]}))
+    assert len(inj.heal()) == 1 and fake_cli.read()["up"]

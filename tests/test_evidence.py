@@ -3,7 +3,9 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from faultpilot.evidence import clean, log_changes, metric_changes
+import pytest
+
+from faultpilot.evidence import Watcher, clean, log_changes, metric_changes
 
 
 def test_only_unusual_lines_are_reported():
@@ -14,9 +16,27 @@ def test_only_unusual_lines_are_reported():
     assert log_changes(ok, ok * 2, 10, 20) == []
 
 
-def test_secrets_are_hidden():
-    line = clean('user=a@b.com Authorization: Bearer abc.def password="hunter2" api_key=xyz ok')
-    assert not any(x in line for x in ("a@b.com", "abc.def", "hunter2", "xyz")) and line.endswith("ok")
+@pytest.mark.parametrize("line", [
+    "access_token=S3CRET-value", "refresh_token: S3CRET", "client_secret=S3CRET", "DB_PASSWORD=S3CRET", "AWS_SECRET_ACCESS_KEY=S3CRET/x+y",
+    '{"accessToken":"S3CRET"}', "postgres://app:S3CRET@db:5432/x", "Cookie: session=S3CRET; b=S3CRET", "Authorization: Token S3CRET",
+    "Authorization: Bearer S3CRET", 'password="my S3CRET x"', r'{\"password\":\"S3CRET\"}', "\x1b[36mpassword=\x1b[0mS3CRET",
+    "got eyJhbGciS3CRET.eyJzdWIiS3CRET.S3CRET", "key sk-ant-api03-S3CRETS3CRET", "calling with Bearer S3CRETS3CRET", "api_key=S3CRET",
+    "password is S3CRET", "http://u:S3CRET@prom"])
+def test_secrets_are_hidden(line):
+    assert "S3CRET" not in clean(line), clean(line)
+
+
+def test_ordinary_lines_survive():
+    assert clean("a@b.com pool exhausted after 30 ms ok") == "[email] pool exhausted after 30 ms ok"
+    assert "\x1b" not in clean("\x1b]0;title\x07 \x1b[31mred")
+
+
+def test_unreadable_evidence_is_reported_not_raised(tmp_path):
+    w = Watcher({"p": {"prometheus": "http://u:S3CRET@prom:x", "query": "q"}, "f": {"file": "nope.log"}}, tmp_path)
+    w.mark()
+    w.mark()
+    got = w.compare(0, 1, 2)
+    assert got["p"]["error"] and got["f"]["error"] and "S3CRET" not in str(got)
 
 
 def test_prometheus():

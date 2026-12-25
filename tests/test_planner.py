@@ -138,3 +138,16 @@ def test_evidence_goes_to_the_ai_only_when_allowed(llm):
     p.cfg.ai["send_evidence"] = True
     p.explain(r)
     assert ["db timeout" in json.dumps(x["messages"]) for x in seen] == [False, True]
+
+
+def test_planning_works_in_production(make, raw):
+    cfg = make({**raw, "protected": True, "guardrails": {"allow_production": True}})
+    assert {e["fault"]["type"] for e in RulePlanner(cfg).propose([], 9)["experiments"]} == {"latency", "error"}
+
+
+def test_history_about_a_removed_target_is_ignored(make, raw):
+    raw["targets"]["db"]["allow"] = ["down"]
+    cfg = make(raw)
+    old = [{"experiment": {"name": n, "fault": {"target": n, "type": "down"}}, "verdict": "HELD", "started": "2026-01-01"}
+           for n in ("db", "gone")]
+    assert RulePlanner(cfg).propose(old)["experiments"] == []

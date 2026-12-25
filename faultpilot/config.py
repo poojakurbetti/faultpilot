@@ -7,6 +7,7 @@ written by a model can never do anything a hand-written one could not.
 from __future__ import annotations
 
 import copy
+import math
 import os
 import re
 from pathlib import Path
@@ -55,13 +56,16 @@ PHASES = {"baseline": "10s", "fault": "20s", "recovery": "15s"}
 EXPERIMENT_KEYS = {"name", "hypothesis", "fault", "also", "phases", "rate", "expect"}
 MAX_FAULTS = 3
 # Ceilings for protected environments. The config can lower them, never raise them.
-PRODUCTION = {"max_fault_duration": 30, "abort_error_rate": 0.05, "max_percent": 10}
+PRODUCTION = {"max_fault_duration": 30, "abort_error_rate": 0.05, "abort_window": 5, "max_percent": 10}
+# Faults that hit one instance, or a small share of calls. The rest take out everything at once.
+PRODUCTION_FAULTS = {"latency", "error", "packet-loss", "pod-kill", "stop", "reboot", "restart", "reset", "stop-task",
+                     "run-template", "run-experiment"}
 
 
 def seconds(value) -> float:
     if isinstance(value, bool):
         raise ValueError(f"not a duration: {value!r}")
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and 0 <= value < math.inf:
         return float(value)
     m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m)?\s*", str(value))
     if not m:
@@ -156,6 +160,7 @@ class Config:
         if self.protected:
             g = self.guardrails
             g["max_fault_duration"] = min(seconds(g["max_fault_duration"]), PRODUCTION["max_fault_duration"])
+            g["abort_window"] = min(seconds(g["abort_window"]), PRODUCTION["abort_window"])
             g["abort_error_rate"] = min(g["abort_error_rate"], PRODUCTION["abort_error_rate"])
             g["abort_p95_ms"] = min(g["abort_p95_ms"] or 1e9, 2 * self.slo["p95_ms"])
         self.experiments = [self.check_experiment(e) for e in d.get("experiments") or []]
@@ -177,9 +182,21 @@ class Config:
 
     @property
     def protected(self) -> bool:
-        if "protected" in self.data:
-            return bool(self.data["protected"])
-        return bool(re.search(r"(^|[-_.])(prod|production|live)($|[-_.])", self.env, re.I))
+        """A production-looking name always counts; the config can add protection but not remove it."""
+        return (self.data.get("protected") is True
+                or bool(re.search(r"(^|[-_.])(prod|production|live)($|[-_.])", self.env, re.I)))
+
+    def faults_for(self, name) -> dict:
+        """What may be done to this target here, with bounds."""
+        target = self.targets[name]
+        table = faults_for(target)
+        if not self.protected:
+            return table
+        if target["kind"] != "command":
+            table = {k: v for k, v in table.items() if k in PRODUCTION_FAULTS}
+        limits = {"percent": PRODUCTION["max_percent"], "count": 1}
+        return {kind: {k: (min(d, limits.get(k, d)), lo, min(hi, limits.get(k, hi))) for k, (d, lo, hi) in spec.items()}
+                for kind, spec in table.items()}
 
     def _validate(self):
         errs = []
@@ -191,7 +208,8 @@ class Config:
             errs.append(f"load.base_url host {url.hostname!r} is not in guardrails.allowed_hosts; "
                         "add it only if you own it or may load-test it")
         rate = ld.setdefault("rate", 10)
-        if not isinstance(rate, int) or isinstance(rate, bool) or not 1 <= rate <= self.guardrails["max_rate"]:
+        top = self.guardrails["max_rate"]
+        if not isinstance(rate, int) or isinstance(rate, bool) or not isinstance(top, int) or not 1 <= rate <= top:
             errs.append(f"load.rate must be a whole number from 1 to {self.guardrails['max_rate']} (guardrails.max_rate)")
         for key, src in (("timeout", ld), ):
             try:
@@ -215,8 +233,19 @@ class Config:
                     errs.append(f"load.requests[{i}] needs a path starting with /")
         if self.protected and not self.guardrails["allow_production"]:
             errs.append(f"environment {self.env!r} looks like production; set guardrails.allow_production: true to permit it")
+        g = self.guardrails
+        rate = g["abort_error_rate"]
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not 0 < rate <= 1:
+            errs.append("guardrails.abort_error_rate must be a number above 0 and up to 1")
+        if not isinstance(g["max_rate"], int) or isinstance(g["max_rate"], bool) or g["max_rate"] < 1:
+            errs.append("guardrails.max_rate must be a whole number of at least 1")
+        for where, key, value in (("guardrails", "allow_production", g["allow_production"]),
+                                  ("ai", "send_evidence", self.ai.get("send_evidence", False)),
+                                  ("", "protected", self.data.get("protected", False))):
+            if not isinstance(value, bool):
+                errs.append(f"{where + '.' if where else ''}{key} must be true or false")
         limit = self.guardrails["abort_p95_ms"]
-        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit <= 0):
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or not 0 < limit < math.inf):
             errs.append("guardrails.abort_p95_ms must be a number of milliseconds")
         for name, t in self.targets.items():
             errs += [f"targets.{name}: {e}" for e in self._target_errors(t)]
@@ -276,12 +305,12 @@ class Config:
 
         def check_fault(fault):
             fault = fault if isinstance(fault, dict) else {}
-            target = self.targets.get(fault.get("target"))
+            target = self.targets.get(str(fault.get("target")))
             if target is None:
                 errs.append(f"fault.target must be one of: {', '.join(self.targets) or '(no targets configured)'}")
                 return None
-            table = faults_for(target)
-            kind = fault.get("type")
+            table = self.faults_for(fault["target"])
+            kind = str(fault.get("type"))
             if kind not in table:
                 errs.append(f"fault.type for {fault['target']} must be one of: {', '.join(table)}")
                 return None
@@ -290,11 +319,7 @@ class Config:
                 errs.append(f"unknown fault parameters: {', '.join(sorted(set(given) - set(table[kind])))}")
             params = {}
             for k, (default, lo, hi) in table[kind].items():
-                if self.protected and target["kind"] == "proxy" and k == "percent":
-                    default = hi = PRODUCTION["max_percent"]
                 params[k] = number(given.get(k, default), lo, hi, f"fault.{k}")
-            if self.protected and target["kind"] == "proxy" and "percent" not in table[kind]:
-                errs.append(f"{kind} hits every call, so it is not allowed in a protected environment")
             return {"target": fault["target"], "type": kind, **params}
 
         extra = e.get("also") or []

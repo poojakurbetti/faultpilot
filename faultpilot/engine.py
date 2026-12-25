@@ -256,7 +256,9 @@ class Engine:
         """Watch until a time, or for as long as until() is true."""
         g = self.cfg.guardrails
         window = seconds(g["abort_window"])
-        slow = max(g["abort_p95_ms"] or 5 * self.cfg.slo["p95_ms"], r["experiment"]["expect"]["p95_ms"])
+        slow = g["abort_p95_ms"] or 5 * self.cfg.slo["p95_ms"]
+        if not self.cfg.protected:
+            slow = max(slow, r["experiment"]["expect"]["p95_ms"])
         going = until if callable(until) else lambda: time.time() < until
         last = 0
         while going():
@@ -369,6 +371,13 @@ def describe_all(exp):
 
 
 def describe(fault):
+    try:
+        return _describe(fault)
+    except KeyError:  # a command target may reuse a built-in name without its parameters
+        return f"Fault '{fault['type']}' on {fault['target']}"
+
+
+def _describe(fault):
     f, t = fault, fault["target"]
     share = f" on {f['percent']:g}% of calls" if f.get("percent", 100) != 100 else ""
     return {

@@ -30,6 +30,8 @@ def run_cmd(argv, timeout=900, cancel=None):
                              stdin=subprocess.DEVNULL, start_new_session=True)
     except FileNotFoundError:
         raise RuntimeError(f"`{argv[0]}` is not installed or not on PATH") from None
+    except OSError as e:
+        raise RuntimeError(f"`{argv[0]}` could not be started: {e.strerror or e}") from None
     deadline = time.time() + timeout
     while True:
         try:
@@ -83,10 +85,15 @@ def _docker(t, fault):
     info = query(["docker", "inspect", cid])[0]
     if info["State"]["Status"] != "running":
         raise RuntimeError(f"container {cid} is {info['State']['Status']}, not running")
+    if info["HostConfig"].get("AutoRemove") and fault["type"] in ("stop", "kill", "memory-limit"):
+        raise RuntimeError(f"container {cid} was started with --rm, so Docker would delete it when it stops")
     more = {"cpu-limit": _cpu, "memory-limit": _memory, "disconnect": _disconnect,
             "packet-loss": _netns, "dns-down": _netns}.get(fault["type"])
     if more:
-        return more(t, cid, fault, info)
+        plan = more(t, cid, fault, info)
+        # The app may have died from the fault (out of memory, say). This does nothing if it is still running.
+        plan["undo"].insert(0, step("docker", "start", cid))
+        return plan
     if fault["type"] == "pause":
         return {"do": [step("docker", "pause", cid)], "undo": [step("docker", "unpause", cid, ok_if="not paused")]}
     return {"do": [step("docker", fault["type"], cid)], "undo": [step("docker", "start", cid)]}
@@ -104,9 +111,9 @@ def _cpu(t, cid, fault, info):
 
 def _memory(t, cid, fault, info):
     host = info["HostConfig"]
-    # Docker cannot set memory back to "no limit", so an unlimited container gets the whole machine instead.
+    # Docker cannot set memory or swap back to "no limit", so an unlimited container gets the whole machine instead.
     before = host.get("Memory") or query(["docker", "info", "--format", "{{json .MemTotal}}"])
-    swap = host.get("MemorySwap") or -1
+    swap = max(host.get("MemorySwap") or 0, 0) or 2 * before
     size = int(fault["mb"] * 1024 * 1024)
     cmd = ["docker", "update", "--memory"]
     return {"do": [step(*cmd, size, "--memory-swap", size, cid)],
@@ -122,20 +129,32 @@ def _disconnect(t, cid, fault, info):
         aliases = [a for a in n.get("Aliases") or [] if not info["Id"].startswith(a)]
         # The default bridge takes no aliases.
         flags = [] if name == "bridge" else [x for a in aliases for x in ("--alias", a)]
-        if (n.get("IPAMConfig") or {}).get("IPv4Address"):
-            flags += ["--ip", n["IPAMConfig"]["IPv4Address"]]
+        for key, flag in (("IPv4Address", "--ip"), ("IPv6Address", "--ip6")):
+            if (n.get("IPAMConfig") or {}).get(key):
+                flags += [flag, n["IPAMConfig"][key]]
         undo.append(step("docker", "network", "connect", *flags, name, cid, ok_if="already exists"))
     return {"do": [step("docker", "network", "disconnect", name, cid) for name in nets], "undo": undo}
 
 
 def _netns(t, cid, fault, info):
     """Run tc or iptables from a helper container inside the target's network."""
-    run = ["docker", "run", "--rm", "--network", f"container:{info['Id']}", "--cap-add", "NET_ADMIN",
-           t.get("tools_image", "nicolaka/netshoot")]
+    mode = info["HostConfig"].get("NetworkMode", "")
+    if mode in ("host", "none") or mode.startswith("container:"):
+        raise RuntimeError(f"container {cid} shares its network ({mode}), so this fault would hit more than the container")
+    image = t.get("tools_image", "nicolaka/netshoot")
+    try:
+        run_cmd(["docker", "image", "inspect", image], 60)
+    except RuntimeError:
+        run_cmd(["docker", "pull", "--quiet", image])
+    run = ["docker", "run", "--rm", "--network", f"container:{info['Id']}", "--cap-add", "NET_ADMIN", image]
     if fault["type"] == "packet-loss":
-        rule = ["tc", "qdisc"]
-        return {"do": [step(*run, *rule, "add", "dev", "eth0", "root", "netem", "loss", f"{fault['percent']:g}%")],
-                "undo": [step(*run, *rule, "del", "dev", "eth0", "root", ok_if="No such file|Invalid argument|handle of zero")]}
+        found = re.findall(r"^qdisc (\S+) .*?\bdev (eth\d+) root", run_cmd([*run, "tc", "qdisc", "show"], 120), re.M)
+        if not found or any(kind != "noqueue" for kind, _ in found):
+            raise RuntimeError(f"container {cid} already has traffic rules of its own; refusing to replace them")
+        rule, devs = [*run, "tc", "qdisc"], [dev for _, dev in found]
+        return {"do": [step(*rule, "add", "dev", d, "root", "netem", "loss", f"{fault['percent']:g}%") for d in devs],
+                "undo": [step(*rule, "del", "dev", d, "root", ok_if="No such file|Invalid argument|handle of zero|Cannot find device")
+                         for d in devs]}
     do, undo = [], []
     for proto in ("udp", "tcp"):
         # The mangle table sees the query before Docker redirects it to its own resolver.
@@ -200,8 +219,10 @@ class Injector:
         self.active.append(entry)
         self._write(self.active)
         for s in plan["do"]:
-            # Never cancel a command whose answer the undo needs.
-            out = run_cmd(s["argv"], cancel=None if plan.get("capture") else cancel)
+            # Never cancel a command whose answer the undo needs, or a docker one: the daemon would
+            # finish it anyway, possibly after the undo.
+            keep = plan.get("capture") or s["argv"][0] == "docker"
+            out = run_cmd(s["argv"], cancel=None if keep else cancel)
             if cap := plan.get("capture"):
                 value = json.loads(out)
                 for k in cap["path"]:
@@ -212,50 +233,60 @@ class Injector:
 
     def undo(self):
         """Undo everything, newest first. One failure never stops the others."""
-        entries, self.active = self.active, []
-        self._undo_all(entries)
+        self._undo_all(self.active)
 
     def _undo_all(self, entries):
-        left, problems = list(entries), []
-        for e in reversed(entries):
+        problems = []
+        for e in reversed(list(entries)):
             try:
                 if "undo" in e:
                     self._replay(e)
                 else:
                     self.hub.set(e["fault"]["target"], None)
-                left.remove(e)
-                self._write(left)
-            except RuntimeError as x:
+                entries.remove(e)
+                self._write(entries)
+            except Exception as x:  # whatever went wrong, the other faults still need undoing
                 problems.append(str(x))
         if problems:
             raise RuntimeError("; ".join(problems))
 
     def _replay(self, entry):
+        problems = []
         for s in entry["undo"]:
-            if any("{captured}" in x for x in s["argv"]):
-                raise RuntimeError("the fault may have started but its id was never returned; check the cloud console, "
-                                   f"then delete {self.journal}")
-            attempt, deadline = 0, time.time() + 900
-            while True:
-                try:
-                    run_cmd(s["argv"])
+            try:
+                self._undo_step(s)
+            except RuntimeError as e:
+                problems.append(str(e))
+        if problems:
+            raise RuntimeError("; ".join(problems))
+
+    def _undo_step(self, s):
+        if any("{captured}" in x for x in s["argv"]):
+            raise RuntimeError("the fault may have started but its id was never returned; check the cloud console, "
+                               f"then delete {self.journal}")
+        attempt, deadline = 0, time.time() + 900
+        while True:
+            try:
+                run_cmd(s["argv"])
+                break
+            except RuntimeError as e:
+                if s.get("ok_if") and re.search(s["ok_if"], str(e), re.I):
                     break
-                except RuntimeError as e:
-                    if s.get("ok_if") and re.search(s["ok_if"], str(e), re.I):
-                        break
-                    if s.get("retry_if") and re.search(s["retry_if"], str(e)) and time.time() < deadline:
-                        time.sleep(5)
-                        continue
-                    attempt += 1
-                    if attempt == 3:
-                        raise RuntimeError(f"COULD NOT UNDO THE FAULT: {e}. It may still be active. Fix the cause, "
-                                           "then run `faultpilot heal`.") from None
-                    time.sleep(2 * attempt)
+                if s.get("retry_if") and re.search(s["retry_if"], str(e)) and time.time() < deadline:
+                    time.sleep(5)
+                    continue
+                attempt += 1
+                if attempt == 3:
+                    raise RuntimeError(f"COULD NOT UNDO THE FAULT: {e}. It may still be active. Fix the cause, "
+                                       "then run `faultpilot heal`.") from None
+                time.sleep(2 * attempt)
 
     def heal(self):
         """Undo what a crashed run left behind. Returns the faults it undid."""
         if not self.journal.exists():
             return []
         entries = json.loads(self.journal.read_text())
+        entries = [entries] if isinstance(entries, dict) else entries  # written by version 0.1
+        faults = [e["fault"] for e in entries]
         self._undo_all(entries)
-        return [e["fault"] for e in entries]
+        return faults

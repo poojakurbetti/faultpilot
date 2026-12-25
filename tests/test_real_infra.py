@@ -66,7 +66,8 @@ def inspect(path):
 
 
 def resolves():
-    return subprocess.run(["docker", "exec", APP, "timeout", "4", "nslookup", "shop"], capture_output=True).returncode == 0
+    return subprocess.run(["docker", "exec", APP, "timeout", "4", "python", "-c",
+                           "import socket; socket.gethostbyname('shop')"], capture_output=True).returncode == 0
 
 
 def cgroup(name):
@@ -143,7 +144,7 @@ def test_docker_log_evidence(app, tmp_path):
     time.sleep(2)
     t1 = time.time()
     for _ in range(4):
-        subprocess.run(["docker", "exec", APP, "wget", "-qO-", "http://localhost:8000/missing"], capture_output=True)
+        subprocess.run(["docker", "exec", APP, "wget", "-qO-", "http://127.0.0.1:8000/missing"], capture_output=True)
     time.sleep(1)
     changes = w.compare(t0, t1, time.time())["app"]["changes"]
     assert any("missing" in c["text"] for c in changes), changes

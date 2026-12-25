@@ -14,7 +14,7 @@ import os
 import urllib.error
 import urllib.request
 
-from .config import Config, ConfigError, faults_for
+from .config import Config, ConfigError
 
 FIRST_TRIES = {"proxy": ["latency", "error", "blackhole", "down"],
                "docker": ["stop", "cpu-limit", "pause", "disconnect", "packet-loss", "dns-down"],
@@ -57,7 +57,7 @@ class RulePlanner:
         planned = tried | {(e["fault"]["target"], e["fault"]["type"]) for e in out}
         columns = []
         for name, t in self.cfg.targets.items():
-            table = faults_for(t)
+            table = self.cfg.faults_for(name)
             order = [f for f in FIRST_TRIES.get(t["kind"], list(table)) if f in table]
             columns.append([(name, f) for f in order if (name, f) not in planned])
         # Breadth first: one fault on every target before a second on any.
@@ -85,7 +85,7 @@ class RulePlanner:
         held = {}
         for h in single:
             f = h["experiment"]["fault"]
-            if h["verdict"] == "HELD":
+            if h["verdict"] == "HELD" and f["target"] in self.cfg.targets and f["type"] in self.cfg.faults_for(f["target"]):
                 held.setdefault(f["target"], f)
         out = []
         for a, b in itertools.combinations(held.values(), 2):
@@ -174,7 +174,7 @@ class LLMPlanner:
                         "client_timeout": c.load["timeout"]},
             "slo": c.slo,
             "max_fault_duration": c.guardrails["max_fault_duration"],
-            "targets": {n: {"kind": t["kind"], "description": t.get("description", ""), "faults": faults_for(t)}
+            "targets": {n: {"kind": t["kind"], "description": t.get("description", ""), "faults": c.faults_for(n)}
                         for n, t in c.targets.items()},
             "existing_experiments": c.experiments,
             "history": [brief(h) for h in history[-20:]],
@@ -221,7 +221,7 @@ class LLMPlanner:
         return self._chat(EXPLAIN, [{"role": "user", "content": json.dumps(
             {"system": self.cfg.description, "result": brief(result),
              **({"changed_inside_the_system": result["evidence"]}
-                if self.cfg.ai.get("send_evidence") and result.get("evidence") else {})})}]).strip()
+                if self.cfg.ai.get("send_evidence") is True and result.get("evidence") else {})})}]).strip()
 
     def _chat(self, system, messages):
         if self.provider == "anthropic":
@@ -329,8 +329,8 @@ def coverage(cfg, history):
         if not h["experiment"].get("also"):
             latest[(f["target"], f["type"])] = h
     rows = []
-    for name, t in cfg.targets.items():
-        for kind in faults_for(t):
+    for name in cfg.targets:
+        for kind in cfg.faults_for(name):
             h = latest.get((name, kind))
             rows.append({"target": name, "fault": kind, "verdict": h["verdict"] if h else None,
                          "rate": h["experiment"]["rate"] if h else None, "when": h["started"][:10] if h else None})

@@ -134,6 +134,8 @@ def cmd_run(engine, args):
         if input(f"This is {engine.cfg.env}. Type its name to go ahead: ").strip() != engine.cfg.env:
             say("Nothing was run.")
             return 0
+    if args.repeat < 1 or (engine.cfg.protected and args.repeat > 1):
+        raise ConfigError("--repeat must be at least 1, and is not available in a protected environment")
     planner = None if args.no_ai else make_planner(engine.cfg)
     results = []
     for e in [e for e in exps for _ in range(args.repeat)]:
@@ -144,7 +146,8 @@ def cmd_run(engine, args):
             add_explanation(engine, planner, r)
         show_result(r)
         results.append(r)
-        if engine.stop_event.is_set() or engine.injector.journal.exists():
+        if (engine.stop_event.is_set() or engine.injector.journal.exists()
+                or (engine.cfg.protected or args.repeat > 1) and r["verdict"] not in ("HELD", "BROKE")):
             break
     return finish(engine, results, args.report)
 
@@ -242,7 +245,6 @@ def score(c):
 
 
 def preflight(cfg):
-    from .config import faults_for
     from .faults import prepare
     import socket
     bad = 0
@@ -256,7 +258,7 @@ def preflight(cfg):
             if t["kind"] == "command":
                 say(f"skip  {name}: command targets have no dry run")
                 continue
-            for f, spec in faults_for(t).items():
+            for f, spec in cfg.faults_for(name).items():
                 plan = prepare(t, {"target": name, "type": f, **{k: v[0] for k, v in spec.items()}})
                 say(f"ok    {name}/{f}")
                 for label in ("do", "undo"):
