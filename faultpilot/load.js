@@ -38,6 +38,8 @@ export default function () {
     headers: r.headers,
     timeout: cfg.timeout_ms,
     tags: { name: r.name },
+    // Following a redirect could send load to a host nobody approved.
+    redirects: r.follow_redirects ? 10 : 0,
     responseCallback: http.expectedStatuses(...r.expect_status),
   });
   if (r.expect_body) {

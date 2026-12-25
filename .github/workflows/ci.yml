@@ -14,3 +14,30 @@ jobs:
       - run: pip install -e '.[dev]' ruff boto3 'moto[server]'
       - run: ruff check --select F,E,W --line-length 160 .
       - run: pytest -q -rs
+
+  real-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - run: pip install -e '.[dev]'
+      - run: docker pull -q python:3.13-alpine && docker pull -q nicolaka/netshoot
+      - run: pytest -q -rs tests/test_real_infra.py
+        env: {FAULTPILOT_REAL: docker}
+      - name: The image builds and can run k6
+        run: |
+          docker build -q -t faultpilot .
+          docker run --rm faultpilot --version
+          docker run --rm --entrypoint k6 faultpilot version
+
+  real-kubernetes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - run: pip install -e '.[dev]'
+      - run: kind create cluster --wait 120s
+      - run: pytest -q -rs tests/test_real_infra.py
+        env: {FAULTPILOT_REAL: kubernetes}

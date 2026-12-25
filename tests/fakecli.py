@@ -20,7 +20,7 @@ def up():
 if state.get("fail") and re.search(state["fail"], line):
     err = "simulated failure"
 elif "docker inspect" in line:
-    out = [{"State": {"Status": "running" if up() else "exited"}}]
+    out = [{"State": {"Status": "running" if up() else "exited"}, "HostConfig": {}}]
 elif "docker ps" in line:
     print("abc123")
     out = None

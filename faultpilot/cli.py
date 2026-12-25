@@ -11,9 +11,9 @@ import yaml
 
 from . import __version__, demo, report, scaffold
 from .config import Config, ConfigError
-from .engine import Engine, describe
+from .engine import Engine, describe, describe_all, load_history
 from .faults import Injector
-from .planner import add_explanation, autopilot, make_planner, tolerance, unattended
+from .planner import add_explanation, autopilot, coverage, make_planner, tolerance, unattended
 
 
 def say(*a):
@@ -21,7 +21,7 @@ def say(*a):
 
 
 def show(e, n=None):
-    say(f"  {f'{n}. ' if n else ''}{e['name']}: {describe(e['fault'])} for {e['phases']['fault']:g}s at {e['rate']} req/s")
+    say(f"  {f'{n}. ' if n else ''}{e['name']}: {describe_all(e)} for {e['phases']['fault']:g}s at {e['rate']} req/s")
     if e["hypothesis"]:
         say(f"     {e['hypothesis']}")
 
@@ -36,6 +36,9 @@ def show_result(r):
         say(f"  - Endpoints outside limits: {', '.join(hit)}")
     if r.get("recovery_s") is not None:
         say(f"  - Recovered in {r['recovery_s']}s")
+    for name, e in (r.get("evidence") or {}).items():
+        for x in e.get("changes", [])[:3]:
+            say(f"  - {name}: {x['text']}")
     if r.get("explanation") or r.get("advice"):
         say(f"  {r.get('explanation') or r['advice']}")
 
@@ -123,9 +126,19 @@ def cmd_run(engine, args):
         exps = [e for e in exps if e["name"] in args.only]
     if not exps:
         raise ConfigError("no experiments to run; add some to the config, or use `faultpilot plan` or `faultpilot auto`")
+    if engine.cfg.protected:
+        if not sys.stdin.isatty():
+            raise RuntimeError("a protected environment needs a person at the terminal")
+        for e in exps:
+            show(e)
+        if input(f"This is {engine.cfg.env}. Type its name to go ahead: ").strip() != engine.cfg.env:
+            say("Nothing was run.")
+            return 0
+    if args.repeat < 1 or (engine.cfg.protected and args.repeat > 1):
+        raise ConfigError("--repeat must be at least 1, and is not available in a protected environment")
     planner = None if args.no_ai else make_planner(engine.cfg)
     results = []
-    for e in exps:
+    for e in [e for e in exps for _ in range(args.repeat)]:
         say("\nRunning")
         show(e)
         r = engine.run(e)
@@ -133,7 +146,8 @@ def cmd_run(engine, args):
             add_explanation(engine, planner, r)
         show_result(r)
         results.append(r)
-        if engine.stop_event.is_set() or engine.injector.journal.exists():
+        if (engine.stop_event.is_set() or engine.injector.journal.exists()
+                or (engine.cfg.protected or args.repeat > 1) and r["verdict"] not in ("HELD", "BROKE")):
             break
     return finish(engine, results, args.report)
 
@@ -183,12 +197,14 @@ def parser():
     sub.add_parser("auto", parents=[common, engine, batch, auto], help="plan, run and learn in a loop")
     r = sub.add_parser("run", parents=[common, engine, batch], help="run experiments from the config or a plan")
     r.add_argument("only", nargs="*", metavar="name")
+    r.add_argument("--repeat", type=int, default=1, help="run each experiment this many times")
     r.add_argument("--plan", help="run experiments from this file instead")
     r = sub.add_parser("plan", parents=[common, engine], help="write suggested experiments to a file for review")
     r.add_argument("--count", type=int, default=5)
     r.add_argument("-o", "--output", default="plan.yaml")
     sub.add_parser("check", parents=[common], help="validate the config and every environment in it")
     sub.add_parser("preflight", parents=[common], help="check that each target is reachable, without injecting anything")
+    sub.add_parser("score", parents=[common], help="show which faults have been tested, and what held")
     sub.add_parser("heal", parents=[common], help="undo a fault left behind by a crash")
     r = sub.add_parser("init", help="write a starter config")
     r.add_argument("--url", default="http://localhost:8080")
@@ -219,8 +235,16 @@ def check(args):
     return bad
 
 
+def score(c):
+    for r in c["rows"]:
+        detail = f"at {r['rate']} req/s on {r['when']}" if r["verdict"] else ""
+        say(f"  {r['verdict'] or 'not tested':<12}{r['target']}/{r['fault']}  {detail}")
+    say(f"Tested {c['tested']} of {c['total']} known faults. {c['held']} of those held.")
+    say("This covers only the faults, load and dates shown. It does not prove the system is reliable.")
+    return 0
+
+
 def preflight(cfg):
-    from .config import faults_for
     from .faults import prepare
     import socket
     bad = 0
@@ -234,7 +258,7 @@ def preflight(cfg):
             if t["kind"] == "command":
                 say(f"skip  {name}: command targets have no dry run")
                 continue
-            for f, spec in faults_for(t).items():
+            for f, spec in cfg.faults_for(name).items():
                 plan = prepare(t, {"target": name, "type": f, **{k: v[0] for k, v in spec.items()}})
                 say(f"ok    {name}/{f}")
                 for label in ("do", "undo"):
@@ -268,9 +292,14 @@ def main(argv=None):
         if args.cmd == "preflight":
             return preflight(cfg)
         if args.cmd == "heal":
-            fault = Injector(cfg.targets, None, workdir).heal()
-            say(f"Undone: {describe(fault)}" if fault else "Nothing to undo.")
+            undone = Injector(cfg.targets, None, workdir).heal()
+            for f in undone:
+                say(f"Undone: {describe(f)}")
+            if not undone:
+                say("Nothing to undo.")
             return 0
+        if args.cmd == "score":
+            return score(coverage(cfg, load_history(cfg, workdir)))
         if args.cmd == "plan":
             planner = make_planner(cfg, not args.no_ai)
             history = [] if args.fresh else Engine(cfg, workdir, args.k6).history

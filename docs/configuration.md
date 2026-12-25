@@ -12,6 +12,7 @@ load:
   timeout: 5s
   requests:
     - {name: products, path: /products, weight: 3, expect_body: mug}
+    # Add `follow_redirects: true` to a request that needs it; the target of a redirect is not checked.
     - {name: order, method: POST, path: /orders, body: {sku: 1}, expect_status: [201]}
   # script: load.js        # or your own k6 script
 
@@ -35,6 +36,48 @@ experiments:
     expect: {p95_ms: 800}
 ```
 
+## Combined faults
+
+Add up to two more faults on other targets. They start together and are all undone, even if one undo fails.
+
+```yaml
+  - name: slow-payments-and-no-cache
+    fault: {target: payments, type: latency, latency_ms: 300}
+    also:
+      - {target: redis, type: down}
+```
+
+## Evidence
+
+Say where to look, and results show which log lines and metrics changed during the fault.
+
+```yaml
+evidence:
+  app: {file: logs/app.log}
+  api: {docker: shop-api}
+  pods: {kubernetes: {context: staging, namespace: shop, selector: app=api}}
+  lambda: {cloudwatch: /aws/lambda/orders, region: ap-south-1}
+  pool: {prometheus: "http://localhost:9090", query: "sum(http_workers_busy)"}
+```
+
+Common secret formats and email addresses are masked before anything is saved. Masking is pattern matching, so it can miss
+unusual formats: do not point it at logs that hold sensitive data. Evidence goes to the AI only with `ai: {send_evidence: true}`.
+
+## Docker targets
+
+| Fault | Parameters (default) |
+|---|---|
+| `stop`, `kill`, `pause` | none |
+| `cpu-limit` | `percent` of one core (10) |
+| `memory-limit` | `mb` (64); the app may be killed, and is then started again on undo |
+| `disconnect` | none; off every Docker network |
+| `packet-loss` | `percent` (20) |
+| `dns-down` | none |
+
+`packet-loss` and `dns-down` run a helper container (`nicolaka/netshoot`, change it with `tools_image`) with network admin
+rights inside the target's network. Containers that share the host's or another container's network are refused. After
+`memory-limit`, a container that had no limit gets one the size of the machine, because Docker cannot remove a limit.
+
 ## Proxy targets
 
 Point your app's dependency URL at `listen`. The proxy exists only while faultpilot runs, so keep `faultpilot ui` open
@@ -53,7 +96,7 @@ the certificate still has to match the name your app connects to.
 `environments.<name>` is merged over the rest of the file. Maps merge, lists are replaced, and `null` removes a key.
 Pick one with `--env` or `FAULTPILOT_ENV`, or set `default_environment`.
 
-A name containing `prod`, `production` or `live` counts as production. Set `protected: true` or `false` to override.
+A name containing `prod`, `production` or `live` always counts as production. Set `protected: true` to add protection to others.
 
 ## Guardrails
 
@@ -88,7 +131,7 @@ and `base_url`, and works with local servers such as Ollama (`http://localhost:1
 variable holding the key.
 
 The model is sent: names, descriptions, endpoint paths, limits, your experiments and past results. It is not sent
-headers, request bodies, addresses or cloud account details.
+headers, request bodies, addresses or cloud account details, or evidence unless `send_evidence` is true.
 
 ## Your own k6 script
 

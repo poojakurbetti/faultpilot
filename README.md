@@ -10,27 +10,26 @@ whether users would have noticed, then puts everything back. An AI planner (opti
 ## What it does
 
 - **Answers one question per experiment:** if this dependency fails, do users stay within the limits you set?
-- **Breaks things in a controlled way:** slow, failing, hanging or unreachable services, and stopped containers, pods and
-  cloud servers.
+- **Breaks things in a controlled way:** slow, failing, hanging or unreachable services; containers short of CPU, memory,
+  DNS or network; stopped pods and cloud servers. Up to three at once.
 - **Measures what users feel:** failed requests, response times, which endpoints were hit, and how long recovery took.
-- **Looks for breaking points:** autopilot narrows down how slow each dependency can get before users notice.
+- **Shows what changed inside:** the log lines and metrics that differ during the fault, from files, Docker, Kubernetes,
+  CloudWatch or Prometheus.
+- **Looks for breaking points:** autopilot narrows down how slow each dependency can get before users notice, then combines
+  faults the system survived one at a time.
+- **Keeps score:** `faultpilot score` lists which faults were tested, when, and what held.
 - **Undoes its faults:** after each run, when you press stop, or early if things get too bad.
-- **Runs where you do:** one config file for your laptop, CI, Docker, Kubernetes, AWS, Azure and Google Cloud.
 
 ## What it does not do
 
-- **It does not fix your app.** It shows the weakness and suggests the usual remedy; the change is yours to make.
-- **It does not prove your app is reliable.** `HELD` means it survived that fault, at that load, that time.
-- **It does not know the root cause.** It sees traffic from the outside, not your code, logs or traces. AI explanations
-  are educated guesses.
+- **It does not fix your app.** It shows the weakness and suggests the usual remedy.
+- **It does not prove your app is reliable.** No tool can. The score covers the faults, load and dates it lists.
+- **It does not prove the root cause.** It shows what changed at the same time, which is evidence, not proof.
 - **It does not let the AI run anything.** The AI suggests; code validates, runs, undoes and decides the verdict.
-- **It is not for production.** Production-looking environments are refused unless you opt in.
-- **It is not a load-testing or security tool.** Load is only the backdrop, and it looks for no vulnerabilities.
-- **It does not cover every failure.** No CPU, memory, disk, DNS or packet-loss faults, no database failover, no
-  serverless faults, and only one fault at a time.
-- **It does not find your services for you,** beyond a basic import from OpenAPI and Docker Compose files.
+- **It is careful in production, not risk-free.** See [Production](#production).
+- **It does not cover every failure.** No disk faults, database failover or serverless faults of its own. AWS FIS and Azure
+  Chaos Studio experiments can fill some of those gaps.
 - **It is not a shared team service.** The console has no login, scheduling or alerts. Keep it on your own machine.
-- **It is not proven on live clouds yet.** See [Status](#status).
 
 ## Try it in a minute
 
@@ -83,7 +82,7 @@ a built-in rule planner does the job, including the search for the latency at wh
 | Target `kind` | Faults |
 |---|---|
 | `proxy` (any HTTP or TCP dependency) | latency, HTTP errors, refused connections, hangs, low bandwidth |
-| `docker` | stop, kill, pause |
+| `docker` | stop, kill, pause, limit CPU or memory, cut the network, lose packets, break DNS |
 | `kubernetes` (incl. EKS, AKS, GKE) | kill pods, scale a deployment |
 | `aws` | EC2 stop/reboot, ECS stop task/scale, Auto Scaling group size, any AWS FIS template |
 | `azure` | VM stop/restart, scale set size, any Chaos Studio experiment |
@@ -93,9 +92,16 @@ a built-in rule planner does the job, including the search for the latency at wh
 One file holds every environment: `faultpilot ui --env aws-staging`. See [clouds](docs/clouds.md) and
 [examples/multi-cloud.yaml](examples/multi-cloud.yaml).
 
+## Production
+
+Test somewhere else first. If you opt in with `allow_production`, faultpilot applies ceilings that the config can lower but
+not raise: one fault at a time, 30 seconds, at most 10% of calls or packets, one instance, and an automatic stop at 5%
+errors. It runs from the terminal only, after you type the environment's name. Any environment whose name contains `prod`,
+`production` or `live` is treated this way.
+
 ## Safety
 
-- Load is only sent to `guardrails.allowed_hosts` (localhost by default).
+- Load is only sent to `guardrails.allowed_hosts` (localhost by default), and redirects are not followed.
 - Production-looking environments are refused unless you opt in, and never run unattended.
 - Cloud targets must name their account, subscription or project, which is checked or passed on every command.
 - The undo is saved to disk before an infrastructure fault is applied. After a crash, run `faultpilot heal`.
@@ -118,10 +124,11 @@ See [examples/github-action.yml](examples/github-action.yml).
 
 ## Status
 
-Version 0.1. The proxy, engine and console are tested with real k6. AWS adapters are tested with the real CLI against
-an emulator, and Google Cloud with the real CLI against a mock API. Azure is tested for argument correctness and
-against a stand-in. **None of the cloud adapters has run against a live account yet**, so start with
-[the AWS sandbox](examples/aws-sandbox) or `preflight`. Kubernetes and Docker are tested against stand-ins. Reports welcome.
+Version 0.2. On every change, the engine and console are tested with real k6, and every Docker and Kubernetes fault is
+applied and undone on real Docker and a real Kubernetes cluster. AWS is tested with the real CLI against an emulator,
+Google Cloud with the real CLI against a mock API, and Azure for argument correctness and against a stand-in. **No cloud
+adapter has run against a live account yet**, and the AI planner has only been tested with canned replies. Start with
+[the AWS sandbox](examples/aws-sandbox) or `preflight`. Reports welcome.
 
 ## License
 

@@ -21,7 +21,7 @@ input[type=number] { width: 58px; font: inherit; padding: 5px; border: 1px solid
     <div class="actions"><label>Up to <input id="budget" type="number" min="1" max="20" value="5"> experiments</label><button id="auto" class="primary">Start</button></div></section>
 </div><div>
   <section class="panel" id="stage"></section>
-  <section class="panel"><h2>History</h2><div id="history"></div></section>
+  <section class="panel"><h2>History</h2><p class="muted" id="cover"></p><div id="history"></div></section>
 </div></div></main>
 <script>/*CHART*/</script>
 <script>
@@ -40,6 +40,7 @@ function draw() {
   $('planner').textContent = `Planner: ${S.planner}`; if (S.note) $('planner').textContent += `. ${S.note}`;
   $('kinds').textContent = S.protected ? 'Off in protected environments.' : `Only touches ${S.unattended.join(' and ')} targets; anything else needs you to press Run.`;
   if (S.error) $('msg').textContent = S.error;
+  $('cover').textContent = `Tested ${S.coverage.tested} of ${S.coverage.total} known faults; ${S.coverage.held} held.`;
   $('plan').disabled = busy; $('auto').disabled = busy || S.protected;
   $('plan').textContent = S.planning ? 'Thinking…' : 'Suggest experiments';
   if (put('exps', S.experiments.map((e, i) => `<div class="exp"><b>${esc(e.name)}</b>${e.source === 'suggested' ? ' <span class="muted">suggested</span>' : ''}<p class="muted">${esc(e.summary)}. ${esc(e.hypothesis)}</p><button data-i="${i}" ${busy ? 'disabled' : ''}>Run</button></div>`).join('') || '<p>None yet. Ask for suggestions below.</p>'))

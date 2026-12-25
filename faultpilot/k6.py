@@ -47,7 +47,7 @@ def script_requests(load):
         out.append({"name": r.get("name") or r["path"], "method": str(r.get("method", "GET")).upper(),
                     "path": r["path"], "weight": r.get("weight", 1), "headers": headers, "body": body,
                     "expect_status": status if isinstance(status, list) else [status],
-                    "expect_body": r.get("expect_body")})
+                    "expect_body": r.get("expect_body"), "follow_redirects": r.get("follow_redirects") is True})
     return out
 
 
