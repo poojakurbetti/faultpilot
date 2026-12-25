@@ -91,3 +91,32 @@ def test_environment_variables(make, raw, monkeypatch):
 def test_bad_targets(make, raw, target, message):
     raw["targets"] = {"x": target}
     assert message in errors(make, raw)
+
+
+def test_combined_faults(make, raw):
+    raw["targets"]["cache"] = {**raw["targets"]["db"], "listen": "127.0.0.1:2"}
+    cfg = make(raw)
+    down = {"target": "cache", "type": "down"}
+    assert cfg.check_experiment({**EXP, "also": [down]})["also"] == [down]
+    for bad in ([{"target": "db", "type": "down"}], [down] * 3, "x"):
+        with pytest.raises(ConfigError):
+            cfg.check_experiment({**EXP, "also": bad})
+
+
+def test_production_is_stricter(make, raw):
+    raw["targets"]["cache"] = {**raw["targets"]["db"], "listen": "127.0.0.1:2"}
+    raw["protected"], raw["guardrails"] = True, {"allow_production": True, "abort_error_rate": 1}
+    cfg = make(raw)
+    assert cfg.guardrails["abort_error_rate"] == 0.05 and cfg.guardrails["max_fault_duration"] == 30
+    assert cfg.check_experiment(EXP)["fault"]["percent"] == 10
+    for bad in ({"fault": {**EXP["fault"], "percent": 50}}, {"fault": {"target": "db", "type": "down"}},
+                {"phases": {"fault": "60s"}}, {"also": [{"target": "cache", "type": "latency"}]}):
+        with pytest.raises(ConfigError):
+            cfg.check_experiment({**EXP, **bad})
+
+
+@pytest.mark.parametrize("source", [{}, {"file": "a", "docker": "b"}, {"prometheus": "http://x"}, {"docker": "--all"},
+                                    {"kubernetes": {"context": "c"}}, "x"])
+def test_bad_evidence(make, raw, source):
+    raw["evidence"] = {"x": source}
+    assert "evidence.x" in errors(make, raw)

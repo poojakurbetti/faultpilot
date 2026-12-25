@@ -9,8 +9,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from .engine import describe
-from .planner import add_explanation, autopilot, make_planner, unattended
+from .engine import describe_all
+from .planner import add_explanation, autopilot, coverage, make_planner, unattended
 from .report import WEB
 
 LOCAL = {"localhost", "127.0.0.1", "::1"}
@@ -38,7 +38,8 @@ class Console:
             "planner": self.planner.name, "note": self.note, "error": self.error, "planning": self.planning,
             "busy": self.job.locked(), "live": self.live,
             "experiments": [{"name": e["name"], "hypothesis": e["hypothesis"], "source": e["source"],
-                             "summary": describe(e["fault"])} for e in self.experiments],
+                             "summary": describe_all(e)} for e in self.experiments],
+            "coverage": {k: v for k, v in coverage(self.cfg, self.engine.history).items() if k != "rows"},
             "history": [{"id": h["id"], "name": h["experiment"]["name"], "verdict": h["verdict"]}
                         for h in reversed(self.engine.history)],
         }
@@ -74,6 +75,8 @@ class Console:
         self.background(go)
 
     def run(self, name):
+        if self.cfg.protected:
+            raise ValueError("protected environments run from the terminal only: faultpilot run <name>")
         exp = next((e for e in self.experiments if e["name"] == name), None)
         if not exp:
             raise ValueError("no such experiment")

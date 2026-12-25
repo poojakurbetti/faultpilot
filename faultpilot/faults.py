@@ -80,12 +80,69 @@ def _docker(t, fault):
             raise RuntimeError(f"compose service {t['compose_service']!r} matches {len(ids)} running containers; "
                                "need exactly 1 (set compose_project or container)")
         cid = ids[0]
-    state = query(["docker", "inspect", cid])[0]["State"]
-    if state["Status"] != "running":
-        raise RuntimeError(f"container {cid} is {state['Status']}, not running")
+    info = query(["docker", "inspect", cid])[0]
+    if info["State"]["Status"] != "running":
+        raise RuntimeError(f"container {cid} is {info['State']['Status']}, not running")
+    more = {"cpu-limit": _cpu, "memory-limit": _memory, "disconnect": _disconnect,
+            "packet-loss": _netns, "dns-down": _netns}.get(fault["type"])
+    if more:
+        return more(t, cid, fault, info)
     if fault["type"] == "pause":
         return {"do": [step("docker", "pause", cid)], "undo": [step("docker", "unpause", cid, ok_if="not paused")]}
     return {"do": [step("docker", fault["type"], cid)], "undo": [step("docker", "start", cid)]}
+
+
+def _cpu(t, cid, fault, info):
+    host = info["HostConfig"]
+    if host.get("NanoCpus"):  # started with --cpus; Docker refuses to mix that with a quota
+        return {"do": [step("docker", "update", "--cpus", fault["percent"] / 100, cid)],
+                "undo": [step("docker", "update", "--cpus", host["NanoCpus"] / 1e9, cid)]}
+    cmd = ["docker", "update", "--cpu-period"]
+    return {"do": [step(*cmd, 100000, "--cpu-quota", int(fault["percent"] * 1000), cid)],
+            "undo": [step(*cmd, host.get("CpuPeriod") or 100000, "--cpu-quota", host.get("CpuQuota") or -1, cid)]}
+
+
+def _memory(t, cid, fault, info):
+    host = info["HostConfig"]
+    # Docker cannot set memory back to "no limit", so an unlimited container gets the whole machine instead.
+    before = host.get("Memory") or query(["docker", "info", "--format", "{{json .MemTotal}}"])
+    swap = host.get("MemorySwap") or -1
+    size = int(fault["mb"] * 1024 * 1024)
+    cmd = ["docker", "update", "--memory"]
+    return {"do": [step(*cmd, size, "--memory-swap", size, cid)],
+            "undo": [step(*cmd, before, "--memory-swap", swap, cid)]}
+
+
+def _disconnect(t, cid, fault, info):
+    nets = info["NetworkSettings"]["Networks"]
+    if not nets or set(nets) & {"host", "none"}:
+        raise RuntimeError(f"container {cid} is not on a network it can be disconnected from")
+    undo = []
+    for name, n in nets.items():
+        aliases = [a for a in n.get("Aliases") or [] if not info["Id"].startswith(a)]
+        # The default bridge takes no aliases.
+        flags = [] if name == "bridge" else [x for a in aliases for x in ("--alias", a)]
+        if (n.get("IPAMConfig") or {}).get("IPv4Address"):
+            flags += ["--ip", n["IPAMConfig"]["IPv4Address"]]
+        undo.append(step("docker", "network", "connect", *flags, name, cid, ok_if="already exists"))
+    return {"do": [step("docker", "network", "disconnect", name, cid) for name in nets], "undo": undo}
+
+
+def _netns(t, cid, fault, info):
+    """Run tc or iptables from a helper container inside the target's network."""
+    run = ["docker", "run", "--rm", "--network", f"container:{info['Id']}", "--cap-add", "NET_ADMIN",
+           t.get("tools_image", "nicolaka/netshoot")]
+    if fault["type"] == "packet-loss":
+        rule = ["tc", "qdisc"]
+        return {"do": [step(*run, *rule, "add", "dev", "eth0", "root", "netem", "loss", f"{fault['percent']:g}%")],
+                "undo": [step(*run, *rule, "del", "dev", "eth0", "root", ok_if="No such file|Invalid argument|handle of zero")]}
+    do, undo = [], []
+    for proto in ("udp", "tcp"):
+        # The mangle table sees the query before Docker redirects it to its own resolver.
+        rule = ["OUTPUT", "-p", proto, "--dport", "53", "-j", "DROP"]
+        do.append(step(*run, "iptables", "-t", "mangle", "-I", *rule))
+        undo.append(step(*run, "iptables", "-t", "mangle", "-D", *rule, ok_if="does a matching rule exist|Bad rule"))
+    return {"do": do, "undo": undo}
 
 
 def _kubernetes(t, fault):
@@ -107,18 +164,23 @@ def _kubernetes(t, fault):
 
 
 class Injector:
-    """Applies one fault at a time and guarantees an undo attempt."""
+    """Applies faults and guarantees an undo attempt for every one of them."""
 
     def __init__(self, targets, hub, workdir):
         self.targets, self.hub = targets, hub
         self.journal = Path(workdir) / "active-fault.json"
-        self.active = None
+        self.active = []
 
-    def _write(self, entry):
+    def _write(self, entries):
+        """Save what must be undone. An empty list removes the journal."""
+        entries = [e for e in entries if "undo" in e]
+        if not entries:
+            self.journal.unlink(missing_ok=True)
+            return
         self.journal.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.journal.with_suffix(".tmp")
         with open(tmp, "w") as f:
-            json.dump(entry, f, indent=2)
+            json.dump(entries, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.journal)
@@ -131,10 +193,11 @@ class Injector:
 
     def inject(self, fault, plan, cancel=None):
         if plan is None:
-            self.active = {"proxy": fault["target"]}
+            self.active.append({"fault": fault})
             self.hub.set(fault["target"], fault)
             return
-        self.active = {"fault": fault, "undo": plan["undo"]}
+        entry = {"fault": fault, "undo": plan["undo"]}
+        self.active.append(entry)
         self._write(self.active)
         for s in plan["do"]:
             # Never cancel a command whose answer the undo needs.
@@ -143,16 +206,29 @@ class Injector:
                 value = json.loads(out)
                 for k in cap["path"]:
                     value = value[k]
-                self.active["undo"] = [{**u, "argv": [a.replace(cap["as"], str(value)) for a in u["argv"]]}
-                                       for u in plan["undo"]]
+                entry["undo"] = [{**u, "argv": [a.replace(cap["as"], str(value)) for a in u["argv"]]}
+                                 for u in plan["undo"]]
                 self._write(self.active)
 
     def undo(self):
-        a, self.active = self.active, None
-        if a and "proxy" in a:
-            self.hub.set(a["proxy"], None)
-        elif a:
-            self._replay(a)
+        """Undo everything, newest first. One failure never stops the others."""
+        entries, self.active = self.active, []
+        self._undo_all(entries)
+
+    def _undo_all(self, entries):
+        left, problems = list(entries), []
+        for e in reversed(entries):
+            try:
+                if "undo" in e:
+                    self._replay(e)
+                else:
+                    self.hub.set(e["fault"]["target"], None)
+                left.remove(e)
+                self._write(left)
+            except RuntimeError as x:
+                problems.append(str(x))
+        if problems:
+            raise RuntimeError("; ".join(problems))
 
     def _replay(self, entry):
         for s in entry["undo"]:
@@ -175,11 +251,11 @@ class Injector:
                         raise RuntimeError(f"COULD NOT UNDO THE FAULT: {e}. It may still be active. Fix the cause, "
                                            "then run `faultpilot heal`.") from None
                     time.sleep(2 * attempt)
-        self.journal.unlink(missing_ok=True)
 
     def heal(self):
+        """Undo what a crashed run left behind. Returns the faults it undid."""
         if not self.journal.exists():
-            return None
-        entry = json.loads(self.journal.read_text())
-        self._replay(entry)
-        return entry["fault"]
+            return []
+        entries = json.loads(self.journal.read_text())
+        self._undo_all(entries)
+        return [e["fault"] for e in entries]

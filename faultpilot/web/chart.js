@@ -72,6 +72,7 @@ const FP = {
       ${r.endpoints ? `<h3>During the fault, by endpoint</h3><div class="scroll"><table><thead><tr><th>Endpoint</th><th>Requests</th><th>Failed</th><th>p50</th><th>p95</th><th></th></tr></thead><tbody>
         ${Object.entries(r.endpoints).map(([n, v]) => `<tr><th>${FP.esc(n)}</th>${cell(v.fault)}<td>${v.affected ? 'outside limits' : 'ok'}</td></tr>`).join('')}</tbody></table></div>` : ''}
       ${r.recovery_s != null ? `<p>Back within the SLO ${r.recovery_s ? `${r.recovery_s}s after the fault was undone` : 'as soon as the fault was undone'}.</p>` : ''}
+      ${Object.entries(r.evidence || {}).some(([, v]) => v.error || v.changes.length) ? `<h3>What changed inside the system</h3>${Object.entries(r.evidence).map(([n, v]) => v.error ? `<p class="muted">${FP.esc(n)}: could not be read (${FP.esc(v.error)})</p>` : v.changes.map((c) => `<p>${FP.esc(n)}: ${FP.esc(c.text)}</p>`).join('')).join('')}` : ''}
       ${r.explanation ? `<h3>Explanation from ${FP.esc(r.explained_by)}</h3><p class="pre">${FP.esc(r.explanation)}</p>` : ''}
       ${r.advice ? `<h3>Usual fix</h3><p>${FP.esc(r.advice)}</p>` : ''}
       ${(r.notes || []).map((n) => `<p class="muted">${FP.esc(n)}</p>`).join('')}

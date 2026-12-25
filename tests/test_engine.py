@@ -54,6 +54,34 @@ def engine(tmp_path_factory):
         s.server_close()
 
 
+@needs_k6
+def test_combined_faults(engine):
+    r = engine.run(engine.cfg.check_experiment({
+        "name": "both", "fault": {"target": "recommendations", "type": "down"},
+        "also": [{"target": "payments", "type": "error"}]}))
+    assert r["verdict"] == "BROKE" and "together with" in r["headline"] and "payments" in r["advice"]
+    assert all(p.fault is None for p in engine.hub.proxies.values())
+
+
+@needs_k6
+def test_logs_show_what_changed(engine):
+    log = engine.cfg.root / "app.log"
+    engine.cfg.evidence = {"shop": {"file": "app.log"}, "gone": {"docker": "no-such-container"}}
+
+    def write(live):
+        with log.open("a") as f:
+            f.write(f"served {time.time()}\n" * 3)
+            if live["phase"] == "fault":
+                f.write(f"payment timed out after {time.time()} ms token=abc123\n" * 2)
+    engine.on_update = write
+    try:
+        e = run(engine, "payments", "latency", latency_ms=100)["evidence"]
+    finally:
+        engine.on_update, engine.cfg.evidence = (lambda live: None), {}
+    assert len(e["shop"]["changes"]) == 1 and "payment timed out" in e["shop"]["changes"][0]["text"]
+    assert "abc123" not in str(e) and e["gone"]["error"]
+
+
 def run(engine, target, kind, **params):
     return engine.run(engine.cfg.check_experiment(
         {"name": f"{target}-{kind}", "fault": {"target": target, "type": kind, **params}}))
@@ -86,7 +114,7 @@ def test_stop_undoes_the_fault(engine):
     t = time.time()
     r = run(engine, "payments", "latency", latency_ms=100)
     assert r["verdict"] == "ABORTED" and "Stopped by the user" in r["headline"] and time.time() - t < 12
-    assert engine.injector.active is None and engine.hub.proxies["payments"].fault is None
+    assert not engine.injector.active and engine.hub.proxies["payments"].fault is None
 
 
 @needs_k6

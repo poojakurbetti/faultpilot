@@ -74,8 +74,8 @@ def test_crash_then_heal(fake_cli, tmp_path):
     after = Injector({"t": {"kind": "docker", "container": "c"}}, None, tmp_path / "w")
     with pytest.raises(RuntimeError, match="faultpilot heal"):
         after.prepare({"target": "t", "type": "stop"})
-    assert after.heal()["type"] == "stop"
-    assert fake_cli.read()["up"] is True and after.heal() is None
+    assert [f["type"] for f in after.heal()] == ["stop"]
+    assert fake_cli.read()["up"] is True and after.heal() == []
 
 
 def test_failed_undo_is_loud_and_keeps_the_journal(fake_cli, tmp_path, monkeypatch):
@@ -85,7 +85,7 @@ def test_failed_undo_is_loud_and_keeps_the_journal(fake_cli, tmp_path, monkeypat
     fake_cli.write(**{**state, "fail": "docker start"})
     with pytest.raises(RuntimeError, match="COULD NOT UNDO"):
         inj.undo()
-    assert json.loads(inj.journal.read_text())["undo"]
+    assert json.loads(inj.journal.read_text())[0]["undo"]
 
 
 def test_pod_kill_needs_a_controller(fake_cli, tmp_path):
@@ -96,3 +96,19 @@ def test_pod_kill_needs_a_controller(fake_cli, tmp_path):
     fake_cli.write(pods=[{**pod, "metadata": {"name": "bare"}}])
     with pytest.raises(RuntimeError, match="no controller"):
         inject(tmp_path, K8S, {"type": "pod-kill", "count": 1})
+
+
+def test_one_failed_undo_does_not_stop_the_other(fake_cli, tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    fake_cli.write(size=5)
+    inj = Injector({"c": {"kind": "docker", "container": "c"}, "k": K8S}, None, tmp_path / "w")
+    faults = [{"target": "k", "type": "scale", "replicas": 0}, {"target": "c", "type": "stop"}]
+    for f, p in [(f, inj.prepare(f)) for f in faults]:
+        inj.inject(f, p)
+    fake_cli.write(**{**fake_cli.read(), "fail": "docker start"})
+    with pytest.raises(RuntimeError, match="COULD NOT UNDO"):
+        inj.undo()
+    assert fake_cli.read()["size"] == 5
+    assert [e["fault"]["target"] for e in json.loads(inj.journal.read_text())] == ["c"]
+    fake_cli.write(**{**fake_cli.read(), "fail": None})
+    assert len(inj.heal()) == 1 and fake_cli.read()["up"] and not inj.journal.exists()

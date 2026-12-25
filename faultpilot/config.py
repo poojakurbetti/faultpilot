@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from . import clouds
+from . import clouds, evidence
 
 
 class ConfigError(Exception):
@@ -31,7 +31,14 @@ PROXY_FAULTS = {
     "blackhole": {},
     "throttle": {"kbps": (64, 1, 1000000)},
 }
-DOCKER_FAULTS = {"pause": {}, "kill": {}, "stop": {}}
+DOCKER_FAULTS = {
+    "pause": {}, "kill": {}, "stop": {},
+    "cpu-limit": {"percent": (10, 1, 100)},         # of one core
+    "memory-limit": {"mb": (64, 6, 1048576)},
+    "disconnect": {},                               # off every Docker network
+    "packet-loss": {"percent": (20, 1, 100)},
+    "dns-down": {},
+}
 KUBERNETES_FAULTS = {"pod-kill": {"count": (1, 1, 50)}, "scale": {"replicas": (0, 0, 100)}}
 
 GUARDRAILS = {
@@ -45,7 +52,10 @@ GUARDRAILS = {
     "unattended_kinds": ["proxy", "docker"],
 }
 PHASES = {"baseline": "10s", "fault": "20s", "recovery": "15s"}
-EXPERIMENT_KEYS = {"name", "hypothesis", "fault", "phases", "rate", "expect"}
+EXPERIMENT_KEYS = {"name", "hypothesis", "fault", "also", "phases", "rate", "expect"}
+MAX_FAULTS = 3
+# Ceilings for protected environments. The config can lower them, never raise them.
+PRODUCTION = {"max_fault_duration": 30, "abort_error_rate": 0.05, "max_percent": 10}
 
 
 def seconds(value) -> float:
@@ -140,8 +150,14 @@ class Config:
         self.targets = d.get("targets") or {}
         self.guardrails = {**GUARDRAILS, **(d.get("guardrails") or {})}
         self.ai = d.get("ai") or {}
+        self.evidence = d.get("evidence") or {}
         self.phases = {**PHASES, **(d.get("phases") or {})}
         self._validate()
+        if self.protected:
+            g = self.guardrails
+            g["max_fault_duration"] = min(seconds(g["max_fault_duration"]), PRODUCTION["max_fault_duration"])
+            g["abort_error_rate"] = min(g["abort_error_rate"], PRODUCTION["abort_error_rate"])
+            g["abort_p95_ms"] = min(g["abort_p95_ms"] or 1e9, 2 * self.slo["p95_ms"])
         self.experiments = [self.check_experiment(e) for e in d.get("experiments") or []]
         names = [e["name"] for e in self.experiments]
         dup = {n for n in names if names.count(n) > 1}
@@ -204,6 +220,8 @@ class Config:
             errs.append("guardrails.abort_p95_ms must be a number of milliseconds")
         for name, t in self.targets.items():
             errs += [f"targets.{name}: {e}" for e in self._target_errors(t)]
+        for name, source in self.evidence.items():
+            errs += [f"evidence.{name}: {e}" for e in evidence.errors(source)]
         if errs:
             raise ConfigError(errs)
 
@@ -256,22 +274,39 @@ class Config:
                 errs.append(f"{label} must be a number from {lo:g} to {hi:g}")
             return v
 
-        fault = e.get("fault") if isinstance(e.get("fault"), dict) else {}
-        target = self.targets.get(fault.get("target"))
-        params = {}
-        if target is None:
-            errs.append(f"fault.target must be one of: {', '.join(self.targets) or '(no targets configured)'}")
-        else:
+        def check_fault(fault):
+            fault = fault if isinstance(fault, dict) else {}
+            target = self.targets.get(fault.get("target"))
+            if target is None:
+                errs.append(f"fault.target must be one of: {', '.join(self.targets) or '(no targets configured)'}")
+                return None
             table = faults_for(target)
-            if fault.get("type") not in table:
+            kind = fault.get("type")
+            if kind not in table:
                 errs.append(f"fault.type for {fault['target']} must be one of: {', '.join(table)}")
-            else:
-                spec = table[fault["type"]]
-                given = {k: v for k, v in fault.items() if k not in ("target", "type")}
-                if set(given) - set(spec):
-                    errs.append(f"unknown fault parameters: {', '.join(sorted(set(given) - set(spec)))}")
-                for k, (default, lo, hi) in spec.items():
-                    params[k] = number(given.get(k, default), lo, hi, f"fault.{k}")
+                return None
+            given = {k: v for k, v in fault.items() if k not in ("target", "type")}
+            if set(given) - set(table[kind]):
+                errs.append(f"unknown fault parameters: {', '.join(sorted(set(given) - set(table[kind])))}")
+            params = {}
+            for k, (default, lo, hi) in table[kind].items():
+                if self.protected and target["kind"] == "proxy" and k == "percent":
+                    default = hi = PRODUCTION["max_percent"]
+                params[k] = number(given.get(k, default), lo, hi, f"fault.{k}")
+            if self.protected and target["kind"] == "proxy" and "percent" not in table[kind]:
+                errs.append(f"{kind} hits every call, so it is not allowed in a protected environment")
+            return {"target": fault["target"], "type": kind, **params}
+
+        extra = e.get("also") or []
+        if not isinstance(extra, list) or len(extra) >= MAX_FAULTS:
+            errs.append(f"also must be a list of at most {MAX_FAULTS - 1} more faults")
+            extra = []
+        if extra and self.protected:
+            errs.append("combined faults are not allowed in a protected environment")
+        faults = [check_fault(f) for f in [e.get("fault"), *extra]]
+        hit = [f["target"] for f in faults if f]
+        if len(set(hit)) < len(hit):
+            errs.append("combined faults must each have a different target")
         phases = {}
         given_phases = {**self.phases, **(e.get("phases") or {})}
         if set(given_phases) - set(PHASES):
@@ -303,7 +338,8 @@ class Config:
         return {
             "name": name,
             "hypothesis": str(e.get("hypothesis") or "")[:500],
-            "fault": {"target": fault["target"], "type": fault["type"], **params},
+            "fault": faults[0],
+            "also": faults[1:],
             "phases": phases,
             "rate": int(rate),
             "expect": expect,

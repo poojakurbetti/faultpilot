@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import report
+from . import evidence, report
 from .config import Config, seconds
 from .faults import Injector
 from .k6 import K6Run, find_k6
@@ -27,6 +27,12 @@ ADVICE = {
     "down": "Fail fast when {target} is unreachable, and serve a degraded response where the feature is not essential.",
     "throttle": "Stream or trim large responses from {target}, and set a total deadline rather than only a connect timeout.",
 }
+INFRA_ADVICE = {
+    "cpu-limit": "Give {target} CPU headroom, scale out on CPU use, and shed load before requests queue up.",
+    "memory-limit": "Bound the caches and queues in {target}, and set a memory limit with room for peak traffic.",
+    "packet-loss": "Reuse connections to {target}, and retry idempotent calls with short timeouts.",
+    "dns-down": "Cache DNS answers in {target} and keep connections open, so a resolver outage does not stop it.",
+}
 CAPACITY_ADVICE = ("Run more than one replica of {target} across failure domains, check that health checks remove it "
                    "quickly, and give callers a timeout and fallback.")
 
@@ -37,6 +43,19 @@ class Stopped(Exception):
 
 class GuardrailTripped(Exception):
     """Too many failures: undo now, then see whether the system recovers."""
+
+
+def load_history(cfg, workdir, limit=200):
+    """Earlier runs against this system and environment, oldest first."""
+    out = []
+    for path in sorted((Path(workdir) / "runs").glob("*.json"))[-limit:]:
+        try:
+            r = json.loads(path.read_text())
+            if (r["system"], r["environment"]) == (cfg.name, cfg.env) and r["experiment"]["fault"]:
+                out.append(r)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # a damaged file only costs us one memory
+    return out
 
 
 def percentile(sorted_values, q):
@@ -92,19 +111,7 @@ class Engine:
         self.injector = Injector(cfg.targets, self.hub, self.workdir)
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.history: list[dict] = self._load_history() if remember else []
-
-    def _load_history(self, limit=200):
-        """Earlier runs against this system and environment, oldest first."""
-        out = []
-        for path in sorted((self.workdir / "runs").glob("*.json"))[-limit:]:
-            try:
-                r = json.loads(path.read_text())
-                if (r["system"], r["environment"]) == (self.cfg.name, self.cfg.env) and r["experiment"]["fault"]:
-                    out.append(r)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue  # a damaged file only costs us one memory
-        return out
+        self.history: list[dict] = load_history(cfg, self.workdir) if remember else []
 
     def __enter__(self):
         self.hub.start()
@@ -131,18 +138,20 @@ class Engine:
     # -- one experiment ---------------------------------------------------
 
     def _run(self, exp):
-        cfg, ph, fault = self.cfg, exp["phases"], exp["fault"]
+        cfg, ph = self.cfg, exp["phases"]
+        faults = [exp["fault"], *exp.get("also", [])]
         started = datetime.now(timezone.utc)
         r = {"id": f"{started:%Y%m%d-%H%M%S}-{exp['name']}", "system": cfg.name, "environment": cfg.env,
              "started": started.isoformat(timespec="seconds"), "experiment": exp, "slo": cfg.slo,
              "verdict": ERROR, "headline": "", "reasons": [], "phases": {}, "series": [], "marks": {}, "notes": []}
         run, t0, t1, t2 = None, None, None, None
         try:
-            plan = self.injector.prepare(fault)
+            plans = [self.injector.prepare(f) for f in faults]
             timeout = seconds(cfg.load["timeout"])
             # Generous length: cloud faults take minutes to apply. We stop k6 ourselves.
             run = K6Run(self.k6, cfg, exp["rate"], sum(ph.values()) + 1800)
             t0 = self._first_sample(run)
+            watcher = evidence.Watcher(cfg.evidence, cfg.root)
 
             def watch(until, phase, guard_from=None):
                 self._watch(run, until, phase, r, t0, guard_from)
@@ -160,10 +169,11 @@ class Engine:
                 r["headline"] = "The system was already outside its SLO, so no fault was injected."
                 return r
             t1 = time.time()
+            watcher.mark()
             r["marks"]["inject"] = round(t1 - t0, 1)
             tripped = None
             try:
-                self._inject(fault, plan, lambda busy: watch(busy, "fault", guard_from=t1))
+                self._inject(faults, plans, lambda busy: watch(busy, "fault", guard_from=t1))
                 applied = time.time()
                 if applied - t1 > 2:
                     r["notes"].append(f"The fault took {applied - t1:.0f}s to apply.")
@@ -176,19 +186,21 @@ class Engine:
             if t2 - undoing > 2:
                 r["notes"].append(f"Undoing the fault took {t2 - undoing:.0f}s; recovery is timed from when that finished.")
             r["marks"]["revert"] = round(t2 - t0, 1)
+            watcher.mark()
             t3 = t2 + ph["recovery"]
             watch(t3, "recovery")
             self._drain(run, t2, t3, exp["rate"] * ph["recovery"], timeout)
             self._judge(r, run, exp, t1, t2, t3)
             if tripped:
                 r["verdict"], r["headline"] = ABORTED, tripped
+            r["evidence"] = watcher.compare(t0, t1, t2)
         except Stopped as e:
             r["verdict"], r["headline"] = ABORTED, str(e)
             r["reasons"] = [str(e)]
         except Exception as e:  # recorded in the result, whatever went wrong
             r["verdict"], r["headline"], r["reasons"] = ERROR, str(e), [str(e)]
         finally:
-            was_active = self.injector.active is not None
+            was_active = bool(self.injector.active)
             try:
                 self.injector.undo()
             except Exception as e:
@@ -207,13 +219,15 @@ class Engine:
             self.on_update({"phase": "done", "result": r})
         return r
 
-    def _inject(self, fault, plan, watch):
-        """Apply the fault while still watching users, since cloud commands can take minutes."""
+    def _inject(self, faults, plans, watch):
+        """Apply the faults while still watching users, since cloud commands can take minutes."""
         cancel, failed = threading.Event(), []
 
         def go():
             try:
-                self.injector.inject(fault, plan, cancel)
+                for fault, plan in zip(faults, plans):
+                    if not cancel.is_set():
+                        self.injector.inject(fault, plan, cancel)
             except Exception as e:  # re-raised below, on the engine's thread
                 failed.append(e)
         worker = threading.Thread(target=go, daemon=True)
@@ -290,7 +304,7 @@ class Engine:
 
     def _judge(self, r, run, exp, t1, t2, t3):
         samples = run.snapshot()
-        expect, target = exp["expect"], exp["fault"]["target"]
+        expect, faults = exp["expect"], [exp["fault"], *exp.get("also", [])]
         during = [s for s in samples if t1 <= s[0] < t2]
         reasons = [f"During the fault: {x}" for x in
                    breaches(stats(during), expect) + self._checks(run, t1, t2, expect)]
@@ -303,11 +317,12 @@ class Engine:
         r["reasons"] = reasons
         r["verdict"] = BROKE if reasons else HELD
         if reasons:
-            advice = ADVICE if self.cfg.targets[target]["kind"] == "proxy" else {}
-            r["advice"] = advice.get(exp["fault"]["type"], CAPACITY_ADVICE).format(target=target)
-            r["headline"] = f"{describe(exp['fault'])} pushed the system outside its limits."
+            tips = [(ADVICE if self.cfg.targets[f["target"]]["kind"] == "proxy" else INFRA_ADVICE)
+                    .get(f["type"], CAPACITY_ADVICE).format(target=f["target"]) for f in faults]
+            r["advice"] = " ".join(dict.fromkeys(tips))
+            r["headline"] = f"{describe_all(exp)} pushed the system outside its limits."
         else:
-            r["headline"] = f"{describe(exp['fault'])}: users stayed within limits."
+            r["headline"] = f"{describe_all(exp)}: users stayed within limits."
 
     def _finish(self, r, run, t0, t1, t2):
         samples = run.snapshot()
@@ -348,6 +363,11 @@ class Engine:
         (d / f"{r['id']}.html").write_text(report.render([r]))
 
 
+def describe_all(exp):
+    first, *rest = [describe(f) for f in [exp["fault"], *exp.get("also", [])]]
+    return " together with ".join([first, *(x[0].lower() + x[1:] if not x.startswith("HTTP") else x for x in rest)])
+
+
 def describe(fault):
     f, t = fault, fault["target"]
     share = f" on {f['percent']:g}% of calls" if f.get("percent", 100) != 100 else ""
@@ -357,6 +377,14 @@ def describe(fault):
         "down": lambda: f"Refused connections to {t}",
         "blackhole": lambda: f"Unanswered connections to {t}",
         "throttle": lambda: f"Bandwidth to {t} cut to {f['kbps']:g} kbit/s",
+        "cpu-limit": lambda: f"{t} limited to {f['percent']:g}% of one CPU",
+        "memory-limit": lambda: f"{t} limited to {f['mb']:g} MB of memory",
+        "disconnect": lambda: f"{t} cut off from its network",
+        "packet-loss": lambda: f"{f['percent']:g}% packet loss on {t}",
+        "dns-down": lambda: f"DNS lookups failing in {t}",
+        "stop": lambda: f"Stopping {t}",
+        "kill": lambda: f"Killing {t}",
+        "pause": lambda: f"Freezing {t}",
         "pod-kill": lambda: f"Killing {f['count']:g} pod(s) of {t}",
         "scale": lambda: f"Scaling {t} to {f.get('replicas', f.get('size')):g}",
     }.get(f["type"], lambda: f"Fault '{f['type']}' on {t}")()
